@@ -37,6 +37,27 @@ function Get-RawClass {
                        'PercentProcessorPerformance_Base', 'ActualFrequency', 'ActualFrequency_Base', 'PercentPerformanceLimit', 'ProcessorFrequency', 'Timestamp_Sys100NS'
             Filter   = "Name='_Total'"
         }
+        GpuEngine = @{ Class = 'Win32_PerfRawData_GPUPerformanceCounters_GPUEngine'; Property = 'Name', 'RunningTime', 'Timestamp_Sys100NS' }
+        Process   = @{ Class = 'Win32_PerfRawData_PerfProc_Process'; Property = 'Name', 'IDProcess', 'PercentProcessorTime', 'WorkingSetPrivate', 'Timestamp_Sys100NS' }
+        Disk      = @{ Class = 'Win32_PerfRawData_PerfDisk_PhysicalDisk'; Property = 'Name', 'PercentIdleTime', 'Timestamp_Sys100NS' }
+        Network   = @{ Class = 'Win32_PerfRawData_Tcpip_NetworkInterface'; Property = 'Name', 'BytesReceivedPersec', 'BytesSentPersec', 'Timestamp_Sys100NS' }
+        Energy    = @{ Class = 'Win32_PerfRawData_PowerMeterCounter_EnergyMeter'; Property = 'Name', 'Energy', 'Timestamp_Sys100NS' }
+    }
+}
+
+function Get-InstantClass {
+    # Values read once, while waiting between the two reads of the counters.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    @{
+        GpuMemory     = @{ Class = 'Win32_PerfRawData_GPUPerformanceCounters_GPUAdapterMemory'; Property = 'Name', 'SharedUsage', 'DedicatedUsage' }
+        Thermal       = @{ Class = 'Win32_PerfRawData_Counters_ThermalZoneInformation'; Property = 'Name', 'HighPrecisionTemperature', 'Temperature', 'PercentPassiveLimit', 'ThrottleReasons' }
+        System        = @{ Class = 'Win32_OperatingSystem'; Property = 'TotalVisibleMemorySize', 'FreePhysicalMemory', 'LastBootUpTime' }
+        Battery       = @{ Namespace = 'root/wmi'; Class = 'BatteryStatus'; Property = 'PowerOnline', 'Charging', 'RemainingCapacity' }
+        BatteryFull   = @{ Namespace = 'root/wmi'; Class = 'BatteryFullChargedCapacity'; Property = 'FullChargedCapacity' }
+        BatteryCycles = @{ Namespace = 'root/wmi'; Class = 'BatteryCycleCount'; Property = 'CycleCount' }
+        BatteryId     = @{ Class = 'Win32_Battery'; Property = 'DeviceID' }
     }
 }
 
@@ -51,6 +72,53 @@ function Get-PropertyValue {
     $property = $InputObject.PSObject.Properties[$Name]
     if (-not $property) { return $null }
     $property.Value
+}
+
+function Measure-PropertyValue {
+    # $null when no instance has the property.
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $InputObject = @(),
+        [Parameter(Mandatory, Position = 1)][string] $Name,
+        [ValidateSet('Sum', 'Maximum')][string] $Statistic = 'Sum'
+    )
+    $values = @(foreach ($item in $InputObject) { $value = Get-PropertyValue $item $Name; if ($null -ne $value) { [double] $value } })
+    if (-not $values.Count) { return $null }
+    if ($Statistic -eq 'Maximum') { return ($values | Measure-Object -Maximum).Maximum }
+    ($values | Measure-Object -Sum).Sum
+}
+
+function Test-AnyProperty {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $InputObject = @(), [Parameter(Mandatory, Position = 1)][string] $Name)
+    foreach ($item in $InputObject) { if (Get-PropertyValue $item $Name) { return $true } }
+    $false
+}
+
+function Test-Instance {
+    # Fixtures and CIM reads may hold $null where a class has no instance.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $InputObject = @())
+    foreach ($item in $InputObject) { if ($null -ne $item) { return $true } }
+    $false
+}
+
+function ConvertTo-InstanceMap {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $InputObject = @())
+    $map = @{}
+    foreach ($item in $InputObject) { if ($null -ne $item) { $map[[string] (Get-PropertyValue $item 'Name')] = $item } }
+    $map
+}
+
+function ConvertTo-Rounded {
+    [CmdletBinding()]
+    param([Parameter(Position = 0)][AllowNull()] $Value, [int] $Digits = 1)
+    if ($null -eq $Value) { return $null }
+    [math]::Round([double] $Value, $Digits)
 }
 
 function Get-ManifestVersion {
@@ -101,6 +169,141 @@ function Read-PulseSample {
     $sample
 }
 
+function Get-SystemDrive {
+    # SystemDirectory covers a parent process that cleared SystemDrive.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    if ($env:SystemDrive) { return $env:SystemDrive.TrimEnd('\') }
+    [IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd('\')
+}
+
+function Read-DriveSpace {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string] $Name)
+    try {
+        $drive = New-Object IO.DriveInfo $Name
+        [pscustomobject]@{ Name = $Name; TotalBytes = [double] $drive.TotalSize; FreeBytes = [double] $drive.AvailableFreeSpace }
+    } catch {
+        Write-Verbose "${Name}: $($_.Exception.Message)"
+        $null
+    }
+}
+
+function Read-PulseState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path)
+    try { [IO.File]::ReadAllText($Path) | ConvertFrom-Json } catch { $null }
+}
+
+function Save-PulseState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string] $Name, [AllowNull()] $Value)
+    $state = Read-PulseState $Path
+    if (-not $state) { $state = [pscustomobject]@{} }
+    $state | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    try {
+        $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force
+        [IO.File]::WriteAllText($Path, ($state | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
+    } catch { Write-Verbose "${Path}: $($_.Exception.Message)" }
+}
+
+function Invoke-PowerCfg {
+    # Native stderr turns into a terminating error under ErrorActionPreference Stop on Windows PowerShell 5.1.
+    [CmdletBinding()]
+    [OutputType([object[]], [Array])]
+    param([Parameter(Mandatory)][string[]] $ArgumentList)
+    $ErrorActionPreference = 'Continue'
+    $output = & (Join-Path $env:SystemRoot 'System32\powercfg.exe') @ArgumentList 2>$null
+    if ($LASTEXITCODE) { return , @() }
+    , @($output)
+}
+
+function Read-BatteryReport {
+    # Without administrator rights, the design capacity is only in the powercfg battery report.
+    [CmdletBinding()]
+    [OutputType([xml])]
+    param()
+    $path = Join-Path ([IO.Path]::GetTempPath()) "syspulse-$PID-battery.xml"
+    try {
+        $null = Invoke-PowerCfg '/batteryreport', '/xml', '/output', $path
+        [xml] [IO.File]::ReadAllText($path)
+    } catch {
+        Write-Verbose "battery report: $($_.Exception.Message)"
+        $null
+    } finally { Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue }
+}
+
+function ConvertFrom-BatteryReport {
+    [CmdletBinding()]
+    [OutputType([double])]
+    param([AllowNull()] $Report)
+    if (-not $Report) { return $null }
+    $nodes = $Report.SelectNodes("//*[local-name()='Battery']/*[local-name()='DesignCapacity']")
+    $capacity = 0.0
+    foreach ($node in $nodes) { $capacity += [double] $node.InnerText }
+    if ($capacity -le 0) { return $null }
+    $capacity
+}
+
+function Get-BatteryId {
+    # Win32_Battery DeviceID joins serial number, maker and model: a new battery gets a new ID.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $InputObject = @())
+    (@(foreach ($item in $InputObject) { Get-PropertyValue $item 'DeviceID' }) | Where-Object { $_ } | Sort-Object) -join ','
+}
+
+function Get-BatteryDesign {
+    # The battery report takes about half a second, so its result is kept per battery.
+    [CmdletBinding()]
+    param([AllowEmptyString()][string] $Id, [Parameter(Mandatory)][string] $StateFile)
+    if (-not $Id) { return $null }
+    $cached = Get-PropertyValue (Read-PulseState $StateFile) 'BatteryDesign'
+    if ($cached -and (Get-PropertyValue $cached 'Id') -eq $Id) { return Get-PropertyValue $cached 'Capacity' }
+    $capacity = ConvertFrom-BatteryReport (Read-BatteryReport)
+    Save-PulseState $StateFile -Name 'BatteryDesign' -Value ([pscustomobject]@{ Id = $Id; Capacity = $capacity })
+    $capacity
+}
+
+function ConvertFrom-PowerSetting {
+    # powercfg labels are translated, so settings are found by GUID. The last index of a setting is its DC (on battery) value.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Position = 0)][AllowEmptyCollection()][string[]] $Line = @())
+    $values = @{}
+    $current = ''
+    foreach ($text in $Line) {
+        if ($text -match '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})') { $current = $Matches[1].ToLowerInvariant() }
+        elseif ($current -and $text -match '0x([0-9a-f]+)\s*$') { $values[$current] = [Convert]::ToInt32($Matches[1], 16) }
+    }
+    $values
+}
+
+function Read-BatteryLevel {
+    # Windows constants: BATLEVELLOW and BATLEVELCRIT in the battery subgroup.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    $values = ConvertFrom-PowerSetting (Invoke-PowerCfg '/q', 'SCHEME_CURRENT', 'SUB_BATTERY')
+    $low = $values['8183ba9a-e910-48da-8769-14ae6dc1170a']
+    if ($null -eq $low) { return $null }
+    [pscustomobject]@{ Low = $low; Critical = $values['9a66d8d7-4ff7-4ef9-b5a2-5a326ca2a469'] }
+}
+
+function Add-PulseContext {
+    # What CIM does not give: space on the system drive, battery design capacity, and the battery
+    # levels set in Windows, read only when the battery is about to need them.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable] $Instant, [Parameter(Mandatory)][string] $StateFile)
+    $Instant.Drive = Read-DriveSpace (Get-SystemDrive)
+    $Instant.BatteryDesign = Get-BatteryDesign -Id (Get-BatteryId $Instant['BatteryId']) -StateFile $StateFile
+    $Instant.BatteryLevel = $null
+    $battery = Get-BatteryMeasure -Status $Instant['Battery'] -Full $Instant['BatteryFull']
+    if ($battery -and -not $battery.PowerOnline -and $null -ne $battery.Percent -and $battery.Percent -le 20) { $Instant.BatteryLevel = Read-BatteryLevel }
+}
+
 #endregion
 #region Measures
 
@@ -134,7 +337,8 @@ function Limit-Percent {
     [CmdletBinding()]
     [OutputType([double])]
     param([Parameter(Mandatory)][double] $Value)
-    [math]::Round([math]::Min(100, [math]::Max(0, $Value)), 1)
+    # Double literals: with an integer first argument, PowerShell picks the Int32 overloads.
+    [math]::Round([math]::Min([double] 100, [math]::Max([double] 0, $Value)), 1)
 }
 
 function Get-CpuFrequency {
@@ -170,22 +374,433 @@ function Get-CpuMeasure {
     }
 }
 
+function Get-ElapsedSecond {
+    [CmdletBinding()]
+    param([AllowNull()] $First, [AllowNull()] $Second)
+    $delta = Get-CounterDelta $First $Second -Name 'Timestamp_Sys100NS'
+    if (-not ($delta -gt 0)) { return $null }
+    $delta / 1e7
+}
+
+function Get-SoftwareAdapter {
+    # Software renderers hold almost no memory. LUIDs change from one PC, and one boot, to the next.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $Memory = @())
+    foreach ($adapter in $Memory) {
+        $used = [double] (Get-PropertyValue $adapter 'SharedUsage') + [double] (Get-PropertyValue $adapter 'DedicatedUsage')
+        if ($used -lt 1MB -and [string] (Get-PropertyValue $adapter 'Name') -match 'luid_(0x[0-9a-f]+_0x[0-9a-f]+)') { $Matches[1] }
+    }
+}
+
+function Get-GpuEngineLoad {
+    # One entry per process and engine: the share of the interval the engine worked for that process.
+    [CmdletBinding()]
+    [OutputType([Collections.Generic.List[object]], [Array])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]] $First = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]] $Second = @(),
+        [AllowEmptyCollection()][string[]] $Exclude = @()
+    )
+    # Hundreds of instances, most of them idle: no function call per instance, and idle engines are dropped.
+    $before = @{}
+    foreach ($item in $First) { if ($null -ne $item) { $before[$item.Name] = $item } }
+    $load = New-Object Collections.Generic.List[object]
+    foreach ($item in $Second) {
+        if ($null -eq $item) { continue }
+        $old = $before[$item.Name]
+        if (-not $old -or $item.RunningTime -le $old.RunningTime -or $item.Timestamp_Sys100NS -le $old.Timestamp_Sys100NS) { continue }
+        if ($item.Name -notmatch '^pid_(\d+)_luid_(0x[0-9a-f]+_0x[0-9a-f]+)_phys_(\d+)_eng_(\d+)' -or $Exclude -contains $Matches[2]) { continue }
+        $entry = [pscustomobject]@{
+            Pid     = [int] $Matches[1]
+            Engine  = "$($Matches[2])_$($Matches[3])_$($Matches[4])"
+            Percent = 100 * ([double] $item.RunningTime - [double] $old.RunningTime) / ([double] $item.Timestamp_Sys100NS - [double] $old.Timestamp_Sys100NS)
+        }
+        $load.Add($entry)
+    }
+    , $load
+}
+
+function Get-BusiestEngine {
+    # Like Task Manager: each engine adds up its processes, and the busiest engine gives the load.
+    [CmdletBinding()]
+    [OutputType([double])]
+    param([Parameter(Position = 0)][AllowEmptyCollection()][object[]] $Load = @())
+    $engines = @{}
+    foreach ($entry in $Load) { $engines[$entry.Engine] = [double] $engines[$entry.Engine] + $entry.Percent }
+    $busiest = 0.0
+    foreach ($value in $engines.Values) { if ($value -gt $busiest) { $busiest = $value } }
+    Limit-Percent $busiest
+}
+
+function Get-GpuMeasure {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowEmptyCollection()][object[]] $Load = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]] $Memory = @(),
+        [AllowEmptyCollection()][string[]] $Software = @()
+    )
+    $adapters = @(foreach ($adapter in $Memory) {
+        if ($null -ne $adapter -and [string] (Get-PropertyValue $adapter 'Name') -match 'luid_(0x[0-9a-f]+_0x[0-9a-f]+)' -and $Software -notcontains $Matches[1]) { $adapter }
+    })
+    [pscustomobject]@{
+        Percent        = Get-BusiestEngine $Load
+        DedicatedBytes = Measure-PropertyValue $adapters 'DedicatedUsage'
+        SharedBytes    = Measure-PropertyValue $adapters 'SharedUsage'
+    }
+}
+
+function Get-ProcessMeasure {
+    # Grouped by name like the Task Manager apps (instances are named chrome, chrome#1...).
+    # Memory is the private working set, the Memory column of Task Manager.
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]] $First = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]] $Second = @(),
+        [Parameter(Mandatory)][int] $ProcessorCount,
+        [AllowNull()] $GpuLoad
+    )
+    $before = @{}
+    foreach ($item in $First) { if ($null -ne $item) { $before["$($item.Name)|$($item.IDProcess)"] = $item } }
+    $apps = @{}
+    $owner = @{}
+    foreach ($item in $Second) {
+        if ($null -eq $item -or $item.Name -eq '_Total' -or $item.Name -eq 'Idle') { continue }
+        $name = $item.Name -replace '#\d+$'
+        if (-not $apps.ContainsKey($name)) { $apps[$name] = @{ Name = $name; Cpu = 0.0; Memory = 0.0; Engines = @{} } }
+        $app = $apps[$name]
+        $owner[[int] $item.IDProcess] = $app
+        $app.Memory += [double] $item.WorkingSetPrivate
+        $old = $before["$($item.Name)|$($item.IDProcess)"]
+        if ($old -and $item.Timestamp_Sys100NS -gt $old.Timestamp_Sys100NS) {
+            $app.Cpu += 100 * ([double] $item.PercentProcessorTime - [double] $old.PercentProcessorTime) / ([double] $item.Timestamp_Sys100NS - [double] $old.Timestamp_Sys100NS) / $ProcessorCount
+        }
+    }
+    Add-ProcessGpu -Owner $owner -GpuLoad $GpuLoad
+    ConvertTo-ProcessRow @($apps.Values) -HasGpu ($null -ne $GpuLoad)
+}
+
+function Add-ProcessGpu {
+    # Engine loads summed over the processes of each app, like the GPU total.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable] $Owner, [AllowNull()] $GpuLoad)
+    foreach ($entry in $GpuLoad) {
+        if ($null -eq $entry -or -not $Owner.ContainsKey($entry.Pid)) { continue }
+        $engines = $Owner[$entry.Pid].Engines
+        $engines[$entry.Engine] = [double] $engines[$entry.Engine] + $entry.Percent
+    }
+}
+
+function ConvertTo-ProcessRow {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    # One call for every app, with Limit-Percent inlined: this runs for each of the ~100 apps.
+    param([Parameter(Mandatory, Position = 0)][AllowEmptyCollection()][hashtable[]] $App, [bool] $HasGpu)
+    foreach ($item in $App) {
+        $gpu = $null
+        if ($HasGpu) {
+            $gpu = 0.0
+            foreach ($value in $item.Engines.Values) { if ($value -gt $gpu) { $gpu = $value } }
+            $gpu = [math]::Round([math]::Min([double] 100, $gpu), 1)
+        }
+        $cpu = [math]::Round([math]::Min([double] 100, [math]::Max([double] 0, $item.Cpu)), 1)
+        [pscustomobject]@{ Name = $item.Name; Cpu = $cpu; MemoryBytes = $item.Memory; Gpu = $gpu }
+    }
+}
+
+function Select-TopProcess {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([AllowNull()][AllowEmptyCollection()][object[]] $Process = @(), [int] $Top = 5, [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = 'cpu')
+    $property = @{ cpu = 'Cpu'; memory = 'MemoryBytes'; gpu = 'Gpu' }[$Sort]
+    @($Process | Where-Object { $null -ne $_ } | Sort-Object -Property @{ Expression = $property; Descending = $true }, Name | Select-Object -First $Top)
+}
+
+function Get-ZoneTemperature {
+    # HighPrecisionTemperature is in tenths of a kelvin; builds without it have Temperature, in kelvin. 0 means no reading.
+    [CmdletBinding()]
+    param([AllowNull()] $Zone)
+    $tenths = [double] (Get-PropertyValue $Zone 'HighPrecisionTemperature')
+    if ($tenths -gt 0) { return [math]::Round($tenths / 10 - 273.15, 1) }
+    $kelvin = [double] (Get-PropertyValue $Zone 'Temperature')
+    if ($kelvin -gt 0) { return [math]::Round($kelvin - 273.15, 1) }
+    $null
+}
+
+function Test-ZoneThrottled {
+    # A passive limit below 100 % means the firmware slows the CPU down to cool it.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()] $Zone)
+    $passive = Get-PropertyValue $Zone 'PercentPassiveLimit'
+    $reasons = Get-PropertyValue $Zone 'ThrottleReasons'
+    ($null -ne $passive -and $passive -lt 100) -or ($null -ne $reasons -and $reasons -ne 0)
+}
+
+function Get-ThermalMeasure {
+    # Every zone counts, whatever the firmware names it: the hottest one is shown, any one can throttle.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $Zone = @())
+    $hottest = $null
+    $celsius = $null
+    $throttled = $false
+    foreach ($item in $Zone) {
+        if (Test-ZoneThrottled $item) { $throttled = $true }
+        $value = Get-ZoneTemperature $item
+        if ($null -ne $value -and ($null -eq $celsius -or $value -gt $celsius)) { $celsius = $value; $hottest = $item }
+    }
+    if ($null -eq $celsius) { return $null }
+    [pscustomobject]@{ Celsius = $celsius; Zone = Get-PropertyValue $hottest 'Name'; Throttled = $throttled }
+}
+
+function Get-PowerMeasure {
+    # RAPL energy in picowatt-hours, per package and domain. _Total adds up every other instance.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()][AllowEmptyCollection()][object[]] $First = @(), [AllowNull()][AllowEmptyCollection()][object[]] $Second = @())
+    $before = ConvertTo-InstanceMap $First
+    $watts = @{}
+    foreach ($meter in $Second) {
+        $name = [string] (Get-PropertyValue $meter 'Name')
+        if ($name -notmatch '_(PKG|PP0|PP1|DRAM)$') { continue }
+        $domain = $Matches[1].ToUpperInvariant()
+        $seconds = Get-ElapsedSecond $before[$name] $meter
+        $energy = Get-CounterDelta $before[$name] $meter -Name 'Energy'
+        if ($seconds -and $null -ne $energy) { $watts[$domain] = [double] $watts[$domain] + $energy * 3600 / 1e12 / $seconds }
+    }
+    if (-not $watts.ContainsKey('PKG')) { return $null }
+    [pscustomobject]@{
+        Watts = ConvertTo-Rounded $watts['PKG']
+        Cores = ConvertTo-Rounded $watts['PP0']
+        Gpu   = ConvertTo-Rounded $watts['PP1']
+        Dram  = ConvertTo-Rounded $watts['DRAM']
+    }
+}
+
+function Get-MemoryMeasure {
+    # Free physical memory includes the standby list, so used memory matches Task Manager "In use".
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $System = @())
+    $os = if ($System) { $System[0] } else { $null }
+    $total = [double] (Get-PropertyValue $os 'TotalVisibleMemorySize')
+    if (-not $total) { return $null }
+    $used = $total - [double] (Get-PropertyValue $os 'FreePhysicalMemory')
+    [pscustomobject]@{ Percent = Limit-Percent (100 * $used / $total); UsedBytes = $used * 1KB; TotalBytes = $total * 1KB }
+}
+
+function Get-UptimeSecond {
+    [CmdletBinding()]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyCollection()][object[]] $System = @(), [Parameter(Mandatory)][datetime] $Time)
+    $os = if ($System) { $System[0] } else { $null }
+    $boot = Get-PropertyValue $os 'LastBootUpTime'
+    if (-not $boot) { return $null }
+    $seconds = [math]::Floor(($Time - [datetime] $boot).TotalSeconds)
+    if ($seconds -lt 0) { return $null }
+    $seconds
+}
+
+function Get-DiskActivity {
+    # The busiest physical disk. _Total adds the idle time of every disk, so it can exceed 100 %.
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyCollection()][object[]] $First = @(), [AllowNull()][AllowEmptyCollection()][object[]] $Second = @())
+    $before = ConvertTo-InstanceMap $First
+    $busiest = $null
+    foreach ($disk in $Second) {
+        $name = [string] (Get-PropertyValue $disk 'Name')
+        if ($name -eq '_Total') { continue }
+        $elapsed = Get-CounterDelta $before[$name] $disk -Name 'Timestamp_Sys100NS'
+        $idle = Get-CounterDelta $before[$name] $disk -Name 'PercentIdleTime'
+        if (-not ($elapsed -gt 0) -or $null -eq $idle) { continue }
+        $active = Limit-Percent (100 - 100 * $idle / $elapsed)
+        if ($null -eq $busiest -or $active -gt $busiest) { $busiest = $active }
+    }
+    $busiest
+}
+
+function Get-DiskMeasure {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()][AllowEmptyCollection()][object[]] $First = @(), [AllowNull()][AllowEmptyCollection()][object[]] $Second = @(), [AllowNull()] $Drive)
+    $activity = Get-DiskActivity $First $Second
+    if ($null -eq $activity -and -not $Drive) { return $null }
+    $total = [double] (Get-PropertyValue $Drive 'TotalBytes')
+    $free = Get-PropertyValue $Drive 'FreeBytes'
+    [pscustomobject]@{
+        Percent     = $activity
+        Drive       = Get-PropertyValue $Drive 'Name'
+        FreeBytes   = $free
+        TotalBytes  = if ($total) { $total } else { $null }
+        FreePercent = if ($total -and $null -ne $free) { ConvertTo-Rounded (100 * $free / $total) } else { $null }
+    }
+}
+
+function Get-NetworkMeasure {
+    # Every interface added up. A counter reset (adapter reconnected) counts as no traffic.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([AllowNull()][AllowEmptyCollection()][object[]] $First = @(), [AllowNull()][AllowEmptyCollection()][object[]] $Second = @())
+    $before = ConvertTo-InstanceMap $First
+    $rate = @{ Received = 0.0; Sent = 0.0 }
+    $found = $false
+    foreach ($nic in $Second) {
+        $old = $before[[string] (Get-PropertyValue $nic 'Name')]
+        $seconds = Get-ElapsedSecond $old $nic
+        if (-not $seconds) { continue }
+        $found = $true
+        $rate.Received += [math]::Max(0, [double] (Get-CounterDelta $old $nic -Name 'BytesReceivedPersec')) / $seconds
+        $rate.Sent += [math]::Max(0, [double] (Get-CounterDelta $old $nic -Name 'BytesSentPersec')) / $seconds
+    }
+    if (-not $found) { return $null }
+    [pscustomobject]@{ ReceivedBytesPerSecond = [math]::Round($rate.Received); SentBytesPerSecond = [math]::Round($rate.Sent) }
+}
+
+function Get-BatteryMeasure {
+    # Capacities add up, so a PC with two batteries shows their combined charge.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]] $Status = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]] $Full = @(),
+        [AllowNull()][AllowEmptyCollection()][object[]] $Cycles = @(),
+        [AllowNull()] $DesignCapacity,
+        [AllowNull()] $Level
+    )
+    if (-not (Test-Instance $Status)) { return $null }
+    $remaining = Measure-PropertyValue $Status 'RemainingCapacity'
+    $capacity = Measure-PropertyValue $Full 'FullChargedCapacity'
+    [pscustomobject]@{
+        Percent       = if ($capacity -and $null -ne $remaining) { [math]::Round((Limit-Percent (100 * $remaining / $capacity))) } else { $null }
+        PowerOnline   = Test-AnyProperty $Status 'PowerOnline'
+        Charging      = Test-AnyProperty $Status 'Charging'
+        Cycles        = Measure-PropertyValue $Cycles 'CycleCount' -Statistic Maximum
+        Health        = if ($capacity -and $DesignCapacity) { [math]::Round(100 * $capacity / $DesignCapacity) } else { $null }
+        LowLevel      = Get-PropertyValue $Level 'Low'
+        CriticalLevel = Get-PropertyValue $Level 'Critical'
+    }
+}
+
+#endregion
+#region Verdict
+
+function New-Verdict {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Builds an object.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string] $Rule,
+        [Parameter(Mandatory, Position = 1)][ValidateSet('none', 'warning', 'critical')][string] $Severity,
+        [Parameter(Mandatory, Position = 2)][string] $Message,
+        [Parameter(Position = 3)][string] $Detail = ''
+    )
+    [pscustomobject]@{ Rule = $Rule; Severity = $Severity; Message = $Message; Detail = $Detail }
+}
+
+function Get-ThermalVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pulse)
+    if ($Pulse.Thermal -and $Pulse.Thermal.Throttled) { New-Verdict -Rule 'thermal' -Severity 'critical' -Message 'CPU throttled by heat' }
+}
+
+function Get-LimitVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pulse)
+    $limit = Get-PropertyValue $Pulse.Cpu 'PerformanceLimit'
+    if ($null -ne $limit -and $limit -lt 100) { New-Verdict -Rule 'limit' -Severity 'warning' -Message 'CPU performance limited' }
+}
+
+function Get-CpuVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pulse, [AllowNull()][AllowEmptyCollection()][object[]] $Process = @())
+    $percent = Get-PropertyValue $Pulse.Cpu 'Percent'
+    if (-not ($percent -ge 70)) { return }
+    $top = @(Select-TopProcess $Process -Top 1 -Sort cpu)
+    $detail = if ($top.Count) { 'top: {0} {1} %' -f $top[0].Name, [math]::Round($top[0].Cpu) } else { '' }
+    $severity = if ($percent -ge 90) { 'critical' } else { 'warning' }
+    New-Verdict -Rule 'cpu' -Severity $severity -Message 'High CPU load' -Detail $detail
+}
+
+function Get-MemoryVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pulse)
+    if ((Get-PropertyValue $Pulse.Memory 'Percent') -ge 90) { New-Verdict -Rule 'memory' -Severity 'critical' -Message 'Memory pressure' }
+}
+
+function Get-DiskVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pulse)
+    $free = Get-PropertyValue $Pulse.Disk 'FreePercent'
+    if ($null -ne $free -and $free -lt 10) { New-Verdict -Rule 'disk' -Severity 'critical' -Message "Disk $($Pulse.Disk.Drive) almost full" }
+}
+
+function Get-BatteryVerdict {
+    # Battery saver starts at 20 %; red follows the low battery level set in Windows, when it could be read.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Pulse)
+    $battery = $Pulse.Battery
+    if (-not $battery -or $battery.PowerOnline -or $null -eq $battery.Percent -or $battery.Percent -gt 20) { return }
+    $severity = if ($null -ne $battery.LowLevel -and $battery.Percent -le $battery.LowLevel) { 'critical' } else { 'warning' }
+    New-Verdict -Rule 'battery' -Severity $severity -Message 'Battery low'
+}
+
+function Get-PulseVerdict {
+    # The first rule that fires, in order of priority.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)] $Pulse, [AllowNull()][AllowEmptyCollection()][object[]] $Process = @())
+    $verdict = @(
+        Get-ThermalVerdict $Pulse
+        Get-LimitVerdict $Pulse
+        Get-CpuVerdict $Pulse -Process $Process
+        Get-MemoryVerdict $Pulse
+        Get-DiskVerdict $Pulse
+        Get-BatteryVerdict $Pulse
+    )
+    if ($verdict.Count) { return $verdict[0] }
+    New-Verdict -Rule 'none' -Severity 'none' -Message 'Nothing unusual.'
+}
+
+#endregion
+#region Pulse
+
 function ConvertTo-Pulse {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)][hashtable] $First,
         [Parameter(Mandatory)][hashtable] $Second,
+        [hashtable] $Instant = @{},
+        [int] $ProcessorCount = [Environment]::ProcessorCount,
+        [int] $Top = 5,
+        [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = 'cpu',
         [string] $Computer = $env:COMPUTERNAME,
         [datetime] $Time = (Get-Date)
     )
-    [pscustomobject]@{
+    $hasGpu = Test-Instance $Second['GpuEngine']
+    $software = @(Get-SoftwareAdapter $Instant['GpuMemory'])
+    $gpuLoad = if ($hasGpu) { Get-GpuEngineLoad $First['GpuEngine'] $Second['GpuEngine'] -Exclude $software } else { $null }
+    $processes = @(Get-ProcessMeasure $First['Process'] $Second['Process'] -ProcessorCount $ProcessorCount -GpuLoad $gpuLoad)
+    $pulse = [pscustomobject]@{
         PSTypeName    = 'Syspulse.Pulse'
         SchemaVersion = 1
         Computer      = $Computer
         Time          = $Time.ToString('o')
+        UptimeSeconds = Get-UptimeSecond $Instant['System'] -Time $Time
+        Verdict       = $null
         Cpu           = Get-CpuMeasure $First['Cpu'] $Second['Cpu']
+        Power         = Get-PowerMeasure $First['Energy'] $Second['Energy']
+        Gpu           = if ($hasGpu) { Get-GpuMeasure -Load $gpuLoad -Memory $Instant['GpuMemory'] -Software $software } else { $null }
+        Memory        = Get-MemoryMeasure $Instant['System']
+        Disk          = Get-DiskMeasure $First['Disk'] $Second['Disk'] -Drive $Instant['Drive']
+        Network       = Get-NetworkMeasure $First['Network'] $Second['Network']
+        Thermal       = Get-ThermalMeasure $Instant['Thermal']
+        Battery       = Get-BatteryMeasure -Status $Instant['Battery'] -Full $Instant['BatteryFull'] -Cycles $Instant['BatteryCycles'] -DesignCapacity $Instant['BatteryDesign'] -Level $Instant['BatteryLevel']
+        Processes     = @(Select-TopProcess $processes -Top $Top -Sort $Sort)
     }
+    $pulse.Verdict = Get-PulseVerdict $pulse -Process $processes
+    $pulse
 }
 
 #endregion
@@ -572,6 +1187,11 @@ function Invoke-CliShow {
     if (-not $Request.Json) { Show-UiProgress 'Sampling...' }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try { $pulse = Get-SystemPulse } finally { Hide-UiProgress }
+    if (-not $pulse.Cpu) {
+        # The processor counters exist on every Windows: without them, the counter registry is damaged.
+        Write-UiError 'Windows performance counters are not available.' -Hint 'Rebuild them from an administrator prompt: winmgmt /resyncperf'
+        return 1
+    }
     if ($Request.Json) { Write-UiRaw ($pulse | ConvertTo-Json -Depth 6); return 0 }
     Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Elapsed $watch.Elapsed)
     0
@@ -638,15 +1258,25 @@ function Get-SystemPulse {
     #>
     [CmdletBinding()]
     [OutputType('Syspulse.Pulse')]
-    param([ValidateRange(100, 5000)][int] $SampleMilliseconds = $Script:Config.SampleMs)
+    param(
+        [ValidateRange(100, 5000)][int] $SampleMilliseconds = $Script:Config.SampleMs,
+        [ValidateRange(0, 100)][int] $Top = $Script:Config.DefaultTop,
+        [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = $Script:Config.DefaultSort
+    )
     $classes = Get-RawClass
     $session = New-PulseSession
     try {
         $first = Read-PulseSample -Session $session -Classes $classes
-        Start-Sleep -Milliseconds $SampleMilliseconds
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $instant = Read-PulseSample -Session $session -Classes (Get-InstantClass)
+        Add-PulseContext -Instant $instant -StateFile $Script:Config.StateFile
+        # PowerShell compiles code on first use: a dry run during the wait makes the real conversion fast.
+        $null = ConvertTo-Pulse -First $first -Second $first -Instant $instant
+        $wait = $SampleMilliseconds - [int] $clock.ElapsedMilliseconds
+        if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
         $second = Read-PulseSample -Session $session -Classes $classes
     } finally { if ($session) { Remove-CimSession -CimSession $session -ErrorAction SilentlyContinue } }
-    ConvertTo-Pulse -First $first -Second $second
+    ConvertTo-Pulse -First $first -Second $second -Instant $instant -Top $Top -Sort $Sort
 }
 
 function Invoke-SyspulseCli {
