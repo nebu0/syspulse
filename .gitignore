@@ -1,0 +1,9 @@
+# Runtime data (this folder is also the install location)
+state.json
+settings.json
+syspulse.log
+*.tmp
+.staging/
+
+# Build output
+dist/
