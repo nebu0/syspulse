@@ -538,7 +538,7 @@ function Get-ZoneTemperature {
 }
 
 function Test-ZoneThrottled {
-    # A passive limit below 100 % means the firmware slows the CPU down to cool it.
+    # A passive limit below 100% means the firmware slows the CPU down to cool it.
     [CmdletBinding()]
     [OutputType([bool])]
     param([AllowNull()] $Zone)
@@ -612,7 +612,7 @@ function Get-UptimeSecond {
 }
 
 function Get-DiskActivity {
-    # The busiest physical disk. _Total adds the idle time of every disk, so it can exceed 100 %.
+    # The busiest physical disk. _Total adds the idle time of every disk, so it can exceed 100%.
     [CmdletBinding()]
     param([AllowNull()][AllowEmptyCollection()][object[]] $First = @(), [AllowNull()][AllowEmptyCollection()][object[]] $Second = @())
     $before = ConvertTo-InstanceMap $First
@@ -736,7 +736,7 @@ function Get-CpuVerdict {
     $percent = Get-PropertyValue $Pulse.Cpu 'Percent'
     if (-not ($percent -ge 70)) { return }
     $top = @(Select-TopProcess $Process -Top 1 -Sort cpu)
-    $detail = if ($top.Count) { 'top: {0} {1} %' -f $top[0].Name, [math]::Round($top[0].Cpu) } else { '' }
+    $detail = if ($top.Count) { 'top: {0} {1}%' -f $top[0].Name, [math]::Round($top[0].Cpu) } else { '' }
     $severity = if ($percent -ge 90) { 'critical' } else { 'warning' }
     New-Verdict -Rule 'cpu' -Severity $severity -Message 'High CPU usage' -Detail $detail
 }
@@ -755,7 +755,7 @@ function Get-DiskVerdict {
 }
 
 function Get-BatteryVerdict {
-    # Battery saver starts at 20 %; red follows the low battery level set in Windows, when it could be read.
+    # Battery saver starts at 20%; red follows the low battery level set in Windows, when it could be read.
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Pulse)
     $battery = $Pulse.Battery
@@ -1009,7 +1009,7 @@ function Format-Percent {
     [OutputType([string])]
     param([Parameter(Mandatory, Position = 0)][double] $Value)
     $format = if ($Value -gt 0 -and $Value -lt 9.95) { '0.0' } else { '0' }
-    (Format-Number $Value $format) + ' %'
+    (Format-Number $Value $format) + '%'
 }
 
 function Format-Uptime {
@@ -1220,7 +1220,7 @@ function Format-MeterLine {
         [string] $Suffix = '',
         [AllowEmptyCollection()][object[]] $Detail = @()
     )
-    $value = @(Format-Bar -Percent $Percent -Width $Script:Config.BarWidth -Color $Color) + @(New-Segment (' {0,3} %' -f (Format-Number $Percent)) $Color)
+    $value = @(Format-Bar -Percent $Percent -Width $Script:Config.BarWidth -Color $Color) + @(New-Segment (' {0,3}%' -f (Format-Number $Percent)) $Color)
     if ($Suffix) { $value += New-Segment $Suffix }
     Format-TextLine $Label -Value $value -Detail $Detail
 }
@@ -1273,7 +1273,7 @@ function Format-GpuLine {
 }
 
 function Format-MemoryLine {
-    # Below 10 % available memory, Windows starts to page heavily.
+    # Below 10% available memory, Windows starts to page heavily.
     [CmdletBinding()]
     [OutputType([Array])]
     param([Parameter(Position = 0)][AllowNull()] $Memory)
@@ -1316,7 +1316,7 @@ function Format-ThermalLine {
     $limit = Get-PropertyValue $Cpu 'PerformanceLimit'
     $because = if ($Cause) { " ($Cause)" } else { '' }
     $state, $color = if ($Thermal.Throttled) { 'thermal throttling', 'Red' }
-    elseif ($null -ne $limit -and $limit -lt 100) { "performance limited to $limit %$because", 'Yellow' }
+    elseif ($null -ne $limit -and $limit -lt 100) { "performance limited to $limit%$because", 'Yellow' }
     else { 'no throttling', '' }
     Format-TextLine 'Thermal' -Value @(New-Segment ('{0} {1}C' -f (Format-Number $Thermal.Celsius), [char] 0x00B0) $color) -Detail @(New-Segment $state $color)
 }
@@ -1326,10 +1326,10 @@ function Format-BatteryLine {
     [OutputType([Array])]
     param([Parameter(Position = 0)][AllowNull()] $Battery)
     if (-not $Battery) { return }
-    $charge = @(if ($null -ne $Battery.Percent) { New-Segment "$($Battery.Percent) %" (Get-ChargeColor $Battery) })
+    $charge = @(if ($null -ne $Battery.Percent) { New-Segment "$($Battery.Percent)%" (Get-ChargeColor $Battery) })
     $state = if ($Battery.Charging) { New-Segment 'charging' 'Green' } elseif ($Battery.PowerOnline) { New-Segment 'plugged in' } else { New-Segment 'on battery' }
     $cycles = if ($null -ne $Battery.Cycles) { New-Segment ('{0} cycle{1}' -f $Battery.Cycles, ('s', '')[[int] ($Battery.Cycles -eq 1)]) } else { $null }
-    $health = if ($null -ne $Battery.Health) { New-Segment "health $($Battery.Health) %" (Get-LevelColor $Battery.Health -Warning 80 -Critical 50 -Below) } else { $null }
+    $health = if ($null -ne $Battery.Health) { New-Segment "health $($Battery.Health)%" (Get-LevelColor $Battery.Health -Warning 80 -Critical 50 -Below) } else { $null }
     $detail = @(Join-Detail @($state, $cycles, $health))
     if (-not $charge.Count) { return Format-TextLine 'Battery' -Value $detail }
     Format-TextLine 'Battery' -Value $charge -Detail $detail
