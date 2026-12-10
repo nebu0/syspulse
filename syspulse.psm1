@@ -831,10 +831,9 @@ function Get-UiTheme {
         Down = [string] [char] 0x2193; Up = [string] [char] 0x2191; Ellipsis = [string] [char] 0x2026
     }
     if ($Environment['WT_SESSION'] -or $Environment['TERM_PROGRAM'] -or $Environment['ConEmuANSI'] -eq 'ON') {
-        # Eighth blocks for the sparklines: Lucida Console and the other WGL4 fonts lack them.
-        $symbols += @{ Applied = [string] [char] 0x2713; Skipped = [string] [char] 0x2022; Failed = [string] [char] 0x2717; Spark = -join [char[]] (0x2581..0x2588) }
+        $symbols += @{ Applied = [string] [char] 0x2713; Skipped = [string] [char] 0x2022; Failed = [string] [char] 0x2717 }
     } else {
-        $symbols += @{ Applied = '+'; Skipped = '-'; Failed = 'x'; Spark = '' }
+        $symbols += @{ Applied = '+'; Skipped = '-'; Failed = 'x' }
     }
     @{
         Color       = -not ($NoColor -or $Redirected -or $Environment['NO_COLOR'] -or $Environment['TERM'] -eq 'dumb')
@@ -1004,15 +1003,6 @@ function Limit-Text {
     param([Parameter(Mandatory, Position = 0)][AllowEmptyString()][string] $Text, [Parameter(Mandatory, Position = 1)][int] $Width)
     if ($Text.Length -le $Width) { return $Text }
     $Text.Substring(0, $Width - 1) + $Script:Ui.Symbol.Ellipsis
-}
-
-function Measure-LineWidth {
-    [CmdletBinding()]
-    [OutputType([int])]
-    param([AllowEmptyCollection()][object[]] $Line = @())
-    $width = 0
-    foreach ($segment in $Line) { $width += $segment.Text.Length }
-    $width
 }
 
 function Limit-LineWidth {
@@ -1341,48 +1331,6 @@ function Format-ProcessTable {
     }
 }
 
-function Add-PulseHistory {
-    # The values behind the sparklines, newest last.
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable] $History, [Parameter(Mandatory)] $Pulse, [int] $Length = 30)
-    $values = @{ Cpu = Get-PropertyValue $Pulse.Cpu 'Percent'; Power = Get-PropertyValue $Pulse.Power 'Watts'; Thermal = Get-PropertyValue $Pulse.Thermal 'Celsius' }
-    foreach ($name in $values.Keys) {
-        if ($null -eq $values[$name]) { continue }
-        if (-not $History.ContainsKey($name)) { $History[$name] = New-Object Collections.Generic.List[double] }
-        $History[$name].Add($values[$name])
-        if ($History[$name].Count -gt $Length) { $History[$name].RemoveAt(0) }
-    }
-}
-
-function Format-Sparkline {
-    # CPU on a fixed 0-100 scale; power from zero, temperature over at least 10 degrees, so noise stays flat.
-    [CmdletBinding()]
-    [OutputType([string])]
-    param([Parameter(Mandatory, Position = 0)][string] $Name, [Parameter(Mandatory, Position = 1)][double[]] $Value)
-    $range = $Value | Measure-Object -Minimum -Maximum
-    $low, $high = switch ($Name) {
-        'Cpu' { 0, 100 }
-        'Power' { 0, [math]::Max(1, $range.Maximum) }
-        default { $range.Minimum, [math]::Max($range.Minimum + 10, $range.Maximum) }
-    }
-    $glyph = $Script:Ui.Symbol.Spark
-    -join @(foreach ($item in $Value) { $glyph[[math]::Min(7, [math]::Max(0, [int] [math]::Floor(8 * ($item - $low) / ($high - $low))))] })
-}
-
-function Add-Sparkline {
-    # Appended in one column to the CPU, Power and Thermal lines.
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][Collections.Specialized.OrderedDictionary] $Line, [AllowNull()][hashtable] $History)
-    if (-not $History -or -not $Script:Ui.Symbol.Spark) { return }
-    $names = @(foreach ($name in 'Cpu', 'Power', 'Thermal') { if ($null -ne $Line[$name] -and $History.ContainsKey($name)) { $name } })
-    $column = 0
-    foreach ($name in $names) { $column = [math]::Max($column, (Measure-LineWidth $Line[$name]) + 3) }
-    foreach ($name in $names) {
-        $padding = New-Segment (' ' * ($column - (Measure-LineWidth $Line[$name])))
-        $Line[$name] = @($Line[$name]) + @($padding, (New-Segment (Format-Sparkline $name $History[$name].ToArray()) 'DarkCyan'))
-    }
-}
-
 function Format-Header {
     [CmdletBinding()]
     [OutputType([Array])]
@@ -1396,25 +1344,21 @@ function Format-PulseView {
     # Each measure this PC does not provide leaves its line out.
     [CmdletBinding()]
     [OutputType([Array])]
-    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer, [AllowNull()][hashtable] $History)
+    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer)
     $subtitle = @($Pulse.Computer)
     if ($null -ne $Pulse.UptimeSeconds) { $subtitle += 'up ' + (Format-Uptime $Pulse.UptimeSeconds) }
     Format-Header $subtitle
     , @()
     Format-VerdictLine $Pulse
     , @()
-    $lines = [ordered]@{
-        Cpu     = Format-CpuLine $Pulse.Cpu
-        Power   = Format-PowerLine $Pulse.Power
-        Gpu     = Format-GpuLine $Pulse.Gpu
-        Memory  = Format-MemoryLine $Pulse.Memory
-        Disk    = Format-DiskLine $Pulse.Disk
-        Network = Format-NetworkLine $Pulse.Network
-        Thermal = Format-ThermalLine $Pulse.Thermal -Cpu $Pulse.Cpu
-        Battery = Format-BatteryLine $Pulse.Battery
-    }
-    Add-Sparkline -Line $lines -History $History
-    foreach ($line in $lines.Values) { if ($null -ne $line) { , $line } }
+    Format-CpuLine $Pulse.Cpu
+    Format-PowerLine $Pulse.Power
+    Format-GpuLine $Pulse.Gpu
+    Format-MemoryLine $Pulse.Memory
+    Format-DiskLine $Pulse.Disk
+    Format-NetworkLine $Pulse.Network
+    Format-ThermalLine $Pulse.Thermal -Cpu $Pulse.Cpu
+    Format-BatteryLine $Pulse.Battery
     if ($Pulse.Processes.Count) {
         , @()
         Format-ProcessTable $Pulse.Processes -HasGpu ($null -ne $Pulse.Gpu)
@@ -1668,7 +1612,6 @@ function Invoke-CliWatch {
     }
     $option = Get-ShowOption $Request
     $footer = 'Every {0} s {1} q to quit' -f (Format-Number $option.Interval '0.#'), $Script:Ui.Symbol.Dot
-    $history = @{}
     $cache = @{}
     $session = New-PulseSession
     $control = Set-UiControlC $true
@@ -1681,9 +1624,8 @@ function Invoke-CliWatch {
             $clock = [Diagnostics.Stopwatch]::StartNew()
             $frame = Read-WatchPulse -Session $session -Previous $previous -Option $option -Cache $cache
             $previous = $frame.Sample
-            Add-PulseHistory -History $history -Pulse $frame.Pulse
             Hide-UiProgress
-            $lines = @(Format-PulseView -Pulse $frame.Pulse -Footer $footer -History $history)
+            $lines = @(Format-PulseView -Pulse $frame.Pulse -Footer $footer)
         } while (Wait-WatchFrame -Line $lines -Milliseconds ($option.Interval * 1000 - $clock.ElapsedMilliseconds))
     } finally {
         Hide-UiProgress
