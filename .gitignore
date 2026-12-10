@@ -1,7 +1,7 @@
 # Runtime data (this folder is also the install location)
 state.json
 settings.json
-syspulse.log
+update.log
 *.tmp
 .staging/
 
