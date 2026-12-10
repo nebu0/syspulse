@@ -37,7 +37,8 @@ function Get-RawClass {
                        'PercentProcessorPerformance_Base', 'ActualFrequency', 'ActualFrequency_Base', 'PercentPerformanceLimit', 'ProcessorFrequency', 'Timestamp_Sys100NS'
             Filter   = "Name='_Total'"
         }
-        GpuEngine = @{ Class = 'Win32_PerfRawData_GPUPerformanceCounters_GPUEngine'; Property = 'Name', 'RunningTime', 'Timestamp_Sys100NS' }
+        # Hundreds of engines, most never used since boot: those cannot add any load, so they are not transferred.
+        GpuEngine = @{ Class = 'Win32_PerfRawData_GPUPerformanceCounters_GPUEngine'; Property = 'Name', 'RunningTime', 'Timestamp_Sys100NS'; Filter = 'RunningTime > 0' }
         Process   = @{ Class = 'Win32_PerfRawData_PerfProc_Process'; Property = 'Name', 'IDProcess', 'PercentProcessorTime', 'WorkingSetPrivate', 'Timestamp_Sys100NS' }
         Disk      = @{ Class = 'Win32_PerfRawData_PerfDisk_PhysicalDisk'; Property = 'Name', 'PercentIdleTime', 'Timestamp_Sys100NS' }
         Network   = @{ Class = 'Win32_PerfRawData_Tcpip_NetworkInterface'; Property = 'Name', 'BytesReceivedPersec', 'BytesSentPersec', 'Timestamp_Sys100NS' }
@@ -295,13 +296,17 @@ function Read-BatteryLevel {
 function Add-PulseContext {
     # What CIM does not give: space on the system drive, battery design capacity, and the battery
     # levels set in Windows, read only when the battery is about to need them.
+    # The watch loop passes the same cache to every frame, so the battery values are read once.
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable] $Instant, [Parameter(Mandatory)][string] $StateFile)
+    param([Parameter(Mandatory)][hashtable] $Instant, [Parameter(Mandatory)][string] $StateFile, [hashtable] $Cache = @{})
     $Instant.Drive = Read-DriveSpace (Get-SystemDrive)
-    $Instant.BatteryDesign = Get-BatteryDesign -Id (Get-BatteryId $Instant['BatteryId']) -StateFile $StateFile
+    if (-not $Cache.ContainsKey('BatteryDesign')) { $Cache.BatteryDesign = Get-BatteryDesign -Id (Get-BatteryId $Instant['BatteryId']) -StateFile $StateFile }
+    $Instant.BatteryDesign = $Cache.BatteryDesign
     $Instant.BatteryLevel = $null
     $battery = Get-BatteryMeasure -Status $Instant['Battery'] -Full $Instant['BatteryFull']
-    if ($battery -and -not $battery.PowerOnline -and $null -ne $battery.Percent -and $battery.Percent -le 20) { $Instant.BatteryLevel = Read-BatteryLevel }
+    if (-not $battery -or $battery.PowerOnline -or $null -eq $battery.Percent -or $battery.Percent -gt 20) { return }
+    if (-not $Cache.ContainsKey('BatteryLevel')) { $Cache.BatteryLevel = Read-BatteryLevel }
+    $Instant.BatteryLevel = $Cache.BatteryLevel
 }
 
 #endregion
@@ -453,20 +458,22 @@ function Get-GpuMeasure {
 
 function Get-ProcessMeasure {
     # Grouped by name like the Task Manager apps (instances are named chrome, chrome#1...).
-    # Memory is the private working set, the Memory column of Task Manager.
+    # Memory is the private working set, the Memory column of Task Manager. The measuring process can be left out.
     [CmdletBinding()]
     param(
         [AllowNull()][AllowEmptyCollection()][object[]] $First = @(),
         [AllowNull()][AllowEmptyCollection()][object[]] $Second = @(),
         [Parameter(Mandatory)][int] $ProcessorCount,
-        [AllowNull()] $GpuLoad
+        [AllowNull()] $GpuLoad,
+        [int] $ExcludeId = -1
     )
+    $skip = @{ '_Total' = $true; 'Idle' = $true }
     $before = @{}
     foreach ($item in $First) { if ($null -ne $item) { $before["$($item.Name)|$($item.IDProcess)"] = $item } }
     $apps = @{}
     $owner = @{}
     foreach ($item in $Second) {
-        if ($null -eq $item -or $item.Name -eq '_Total' -or $item.Name -eq 'Idle') { continue }
+        if ($null -eq $item -or $skip.ContainsKey([string] $item.Name) -or $item.IDProcess -eq $ExcludeId) { continue }
         $name = $item.Name -replace '#\d+$'
         if (-not $apps.ContainsKey($name)) { $apps[$name] = @{ Name = $name; Cpu = 0.0; Memory = 0.0; Engines = @{} } }
         $app = $apps[$name]
@@ -776,12 +783,14 @@ function ConvertTo-Pulse {
         [int] $Top = 5,
         [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = 'cpu',
         [string] $Computer = $env:COMPUTERNAME,
-        [datetime] $Time = (Get-Date)
+        [datetime] $Time = (Get-Date),
+        [int] $ExcludeProcess = -1
     )
-    $hasGpu = Test-Instance $Second['GpuEngine']
     $software = @(Get-SoftwareAdapter $Instant['GpuMemory'])
+    $adapters = @(foreach ($adapter in $Instant['GpuMemory']) { if ($null -ne $adapter) { $adapter } })
+    $hasGpu = (Test-Instance $Second['GpuEngine']) -or $adapters.Count -gt $software.Count
     $gpuLoad = if ($hasGpu) { Get-GpuEngineLoad $First['GpuEngine'] $Second['GpuEngine'] -Exclude $software } else { $null }
-    $processes = @(Get-ProcessMeasure $First['Process'] $Second['Process'] -ProcessorCount $ProcessorCount -GpuLoad $gpuLoad)
+    $processes = @(Get-ProcessMeasure $First['Process'] $Second['Process'] -ProcessorCount $ProcessorCount -GpuLoad $gpuLoad -ExcludeId $ExcludeProcess)
     $pulse = [pscustomobject]@{
         PSTypeName    = 'Syspulse.Pulse'
         SchemaVersion = 1
@@ -817,11 +826,15 @@ function Get-UiTheme {
         [hashtable] $Environment = @{},
         [bool] $Redirected = $false
     )
-    $symbols = @{ Dot = [string] [char] 0x00B7; Full = [string] [char] 0x2588; Empty = [string] [char] 0x2591 }
+    $symbols = @{
+        Dot = [string] [char] 0x00B7; Full = [string] [char] 0x2588; Empty = [string] [char] 0x2591
+        Down = [string] [char] 0x2193; Up = [string] [char] 0x2191; Ellipsis = [string] [char] 0x2026
+    }
     if ($Environment['WT_SESSION'] -or $Environment['TERM_PROGRAM'] -or $Environment['ConEmuANSI'] -eq 'ON') {
-        $symbols += @{ Applied = [string] [char] 0x2713; Skipped = [string] [char] 0x2022; Failed = [string] [char] 0x2717 }
+        # Eighth blocks for the sparklines: Lucida Console and the other WGL4 fonts lack them.
+        $symbols += @{ Applied = [string] [char] 0x2713; Skipped = [string] [char] 0x2022; Failed = [string] [char] 0x2717; Spark = -join [char[]] (0x2581..0x2588) }
     } else {
-        $symbols += @{ Applied = '+'; Skipped = '-'; Failed = 'x' }
+        $symbols += @{ Applied = '+'; Skipped = '-'; Failed = 'x'; Spark = '' }
     }
     @{
         Color       = -not ($NoColor -or $Redirected -or $Environment['NO_COLOR'] -or $Environment['TERM'] -eq 'dumb')
@@ -857,11 +870,7 @@ function Get-AnsiCode {
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][string] $Color)
-    $codes = @{
-        Black = 30; DarkRed = 31; DarkGreen = 32; DarkYellow = 33; DarkBlue = 34; DarkMagenta = 35; DarkCyan = 36; Gray = 37
-        DarkGray = 90; Red = 91; Green = 92; Yellow = 93; Blue = 94; Magenta = 95; Cyan = 96; White = 97
-    }
-    [string] $codes[$Color]
+    [string] $Script:AnsiCode[$Color]
 }
 
 function ConvertTo-TerminalText {
@@ -904,8 +913,8 @@ function Write-UiLine {
 function Write-UiRaw {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'The pipeline carries the exit code.')]
     [CmdletBinding()]
-    param([Parameter(Mandatory)][AllowEmptyString()][string] $Text)
-    Write-Host $Text
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Text, [switch] $NoNewline)
+    Write-Host $Text -NoNewline:$NoNewline
 }
 
 function Write-UiError {
@@ -950,6 +959,154 @@ function Format-Number {
     $Value.ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Format-Byte {
+    # Binary units with the names Windows shows; three significant digits at most.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)][double] $Bytes, [Parameter(Position = 1)][string] $Suffix = '')
+    $unit = Get-ByteUnit $Bytes
+    $value = $Bytes / $unit.Divisor
+    $format = if ($unit.Name -eq 'B' -or $value -ge 99.95) { '0' } else { '0.0' }
+    '{0} {1}{2}' -f (Format-Number $value $format), $unit.Name, $Suffix
+}
+
+function Get-ByteUnit {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory, Position = 0)][double] $Bytes)
+    $index = 0
+    while ($Bytes -ge 1024 -and $index -lt 4) { $Bytes /= 1024; $index++ }
+    @{ Divisor = [math]::Pow(1024, $index); Name = @('B', 'KB', 'MB', 'GB', 'TB')[$index] }
+}
+
+function Format-Percent {
+    # One decimal below 10, where it still tells something.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)][double] $Value)
+    $format = if ($Value -gt 0 -and $Value -lt 9.95) { '0.0' } else { '0' }
+    (Format-Number $Value $format) + ' %'
+}
+
+function Format-Uptime {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][double] $Seconds)
+    $span = [timespan]::FromSeconds($Seconds)
+    if ($span.TotalDays -ge 1) { return '{0} d {1} h' -f [math]::Floor($span.TotalDays), $span.Hours }
+    if ($span.TotalHours -ge 1) { return '{0} h {1} min' -f $span.Hours, $span.Minutes }
+    '{0} min' -f $span.Minutes
+}
+
+function Limit-Text {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)][AllowEmptyString()][string] $Text, [Parameter(Mandatory, Position = 1)][int] $Width)
+    if ($Text.Length -le $Width) { return $Text }
+    $Text.Substring(0, $Width - 1) + $Script:Ui.Symbol.Ellipsis
+}
+
+function Measure-LineWidth {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([AllowEmptyCollection()][object[]] $Line = @())
+    $width = 0
+    foreach ($segment in $Line) { $width += $segment.Text.Length }
+    $width
+}
+
+function Limit-LineWidth {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([AllowEmptyCollection()][object[]] $Line = @(), [Parameter(Mandatory)][int] $Width)
+    $left = $Width
+    foreach ($segment in $Line) {
+        if ($left -le 0) { return }
+        if ($segment.Text.Length -le $left) { $segment; $left -= $segment.Text.Length; continue }
+        New-Segment $segment.Text.Substring(0, $left) $segment.Color
+        $left = 0
+    }
+}
+
+function ConvertTo-ScreenText {
+    # A whole frame drawn over the previous one: each line clears its end, the screen is cleared below the last.
+    # Synchronized output (mode 2026) lets the terminal show the frame at once; terminals without it ignore the mode.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyCollection()][object[]] $Line = @(), [Parameter(Mandatory)][int] $Width, [Parameter(Mandatory)][int] $Height, [bool] $Color)
+    $escape = [string] [char] 27
+    $rows = New-Object Collections.Generic.List[object]
+    foreach ($item in $Line) {
+        if ($rows.Count -ge $Height) { break }
+        # One column spare: a character in the last column makes some terminals wrap early.
+        $rows.Add(@(Limit-LineWidth $item -Width ($Width - 1)))
+    }
+    $text = (ConvertTo-TerminalText -Line $rows.ToArray() -Color $Color).Replace([Environment]::NewLine, "$escape[K" + [Environment]::NewLine)
+    # No line break after the last row, so that a full screen does not scroll.
+    $text = $text.Substring(0, [math]::Max(0, $text.Length - [Environment]::NewLine.Length))
+    "$escape[?2026h$escape[H$text$escape[J$escape[?2026l"
+}
+
+function Get-UiWindowSize {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    try { @{ Width = [math]::Max(20, [Console]::WindowWidth); Height = [math]::Max(5, [Console]::WindowHeight) } }
+    catch { @{ Width = 80; Height = 24 } }
+}
+
+function Enter-UiScreen {
+    # Alternate screen with the cursor hidden, like less or htop: the shell history is left untouched.
+    [CmdletBinding()]
+    param()
+    $escape = [string] [char] 27
+    Write-UiRaw "$escape[?1049h$escape[?25l" -NoNewline
+}
+
+function Exit-UiScreen {
+    [CmdletBinding()]
+    param()
+    $escape = [string] [char] 27
+    Write-UiRaw "$escape[?25h$escape[?1049l" -NoNewline
+}
+
+function Set-UiControlC {
+    # Ctrl+C read as a key ends the watch loop normally, so the terminal is always restored.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Console mode of this process only.')]
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)][bool] $AsInput)
+    $previous = [Console]::TreatControlCAsInput
+    [Console]::TreatControlCAsInput = $AsInput
+    $previous
+}
+
+function Read-UiKey {
+    [CmdletBinding()]
+    [OutputType([ConsoleKeyInfo])]
+    param()
+    while ([Console]::KeyAvailable) { [Console]::ReadKey($true) }
+}
+
+function Test-UiQuitKey {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowEmptyCollection()][object[]] $Key = @())
+    foreach ($item in $Key) {
+        if ($item.Key -eq 'Q' -or $item.Key -eq 'Escape') { return $true }
+        if ($item.Key -eq 'C' -and ($item.Modifiers -band [ConsoleModifiers]::Control)) { return $true }
+    }
+    $false
+}
+
+function Test-UiWatchable {
+    # The watch loop reads keys, so it needs a console on both sides.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    $Script:Ui.Interactive -and -not [Console]::IsInputRedirected
+}
+
 #endregion
 #region Views
 
@@ -964,6 +1121,45 @@ function Get-IntensityColor {
     'Red'
 }
 
+function Get-LevelColor {
+    # Health scale: Yellow from the warning level, Red from the critical level. -Below where a low value is bad.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Position = 0)][AllowNull()] $Value, [Parameter(Mandatory)][double] $Warning, [Parameter(Mandatory)][double] $Critical, [switch] $Below)
+    if ($null -eq $Value) { return '' }
+    if ($Below) { $level = @(($Value -lt $Critical), ($Value -lt $Warning)) }
+    else { $level = @(($Value -ge $Critical), ($Value -ge $Warning)) }
+    if ($level[0]) { return 'Red' }
+    if ($level[1]) { return 'Yellow' }
+    ''
+}
+
+function Get-SeverityColor {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Position = 0)][AllowNull()][AllowEmptyString()][string] $Severity)
+    @{ critical = 'Red'; warning = 'Yellow' }[$Severity] + ''
+}
+
+function Get-ChargeColor {
+    # Same rule as the battery verdict.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)] $Battery)
+    Get-SeverityColor (Get-PropertyValue (Get-BatteryVerdict ([pscustomobject]@{ Battery = $Battery })) 'Severity')
+}
+
+function Get-VerdictColor {
+    # The color of the measure behind the verdict.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] $Pulse)
+    $verdict = $Pulse.Verdict
+    if ($verdict.Rule -eq 'none') { return 'DarkGray' }
+    if ($verdict.Rule -eq 'cpu') { return Get-IntensityColor $Pulse.Cpu.Percent }
+    Get-SeverityColor $verdict.Severity
+}
+
 function Format-Bar {
     [CmdletBinding()]
     [OutputType([Array])]
@@ -972,16 +1168,44 @@ function Format-Bar {
     (New-Segment ($Script:Ui.Symbol.Full * $filled) $Color), (New-Segment ($Script:Ui.Symbol.Empty * ($Width - $filled)) 'DarkGray')
 }
 
+function Join-Detail {
+    # The parts of a detail, middle dot between them. Missing parts are $null.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Position = 0)][AllowEmptyCollection()][object[]] $Part = @())
+    $first = $true
+    foreach ($segment in $Part) {
+        if ($null -eq $segment) { continue }
+        if (-not $first) { New-Segment " $($Script:Ui.Symbol.Dot) " 'DarkGray' }
+        $segment
+        $first = $false
+    }
+}
+
+function Format-TextLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param(
+        [Parameter(Mandatory, Position = 0)][string] $Label,
+        [AllowEmptyCollection()][object[]] $Value = @(),
+        [AllowEmptyCollection()][object[]] $Detail = @()
+    )
+    $line = @(New-Segment ('  ' + $Label.PadRight(9)) 'DarkGray') + $Value
+    if ($Value.Count -and $Detail.Count) { $line += New-Segment '   ' }
+    , ($line + $Detail)
+}
+
 function Format-MeterLine {
     [CmdletBinding()]
     [OutputType([Array])]
-    param([Parameter(Mandatory)][string] $Label, [Parameter(Mandatory)][double] $Percent, [AllowEmptyCollection()][object[]] $Detail = @())
-    $color = Get-IntensityColor $Percent
-    $line = @(New-Segment ('  ' + $Label.PadRight(9)) 'DarkGray')
-    $line += Format-Bar -Percent $Percent -Width $Script:Config.BarWidth -Color $color
-    $line += New-Segment (' {0,3} %' -f [math]::Round($Percent)) $color
-    if ($Detail.Count) { $line += New-Segment '   '; $line += $Detail }
-    , $line
+    param(
+        [Parameter(Mandatory, Position = 0)][string] $Label,
+        [Parameter(Mandatory, Position = 1)][double] $Percent,
+        [string] $Color = '',
+        [AllowEmptyCollection()][object[]] $Detail = @()
+    )
+    $value = @(Format-Bar -Percent $Percent -Width $Script:Config.BarWidth -Color $Color) + @(New-Segment (' {0,3} %' -f (Format-Number $Percent)) $Color)
+    Format-TextLine $Label -Value $value -Detail $Detail
 }
 
 function Format-CpuDetail {
@@ -991,6 +1215,172 @@ function Format-CpuDetail {
     if (-not $Cpu.FrequencyMHz) { return }
     New-Segment ('{0} GHz' -f (Format-Number ($Cpu.FrequencyMHz / 1000) '0.00'))
     if ($Cpu.BaseMHz) { New-Segment ('  (base {0})' -f (Format-Number ($Cpu.BaseMHz / 1000) '0.00')) 'DarkGray' }
+}
+
+function Format-CpuLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Cpu)
+    if (-not $Cpu) { return }
+    Format-MeterLine 'CPU' $Cpu.Percent -Color (Get-IntensityColor $Cpu.Percent) -Detail @(Format-CpuDetail $Cpu)
+}
+
+function Format-PowerLine {
+    # RAPL domains: PP0 is the cores, PP1 the integrated GPU.
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Power)
+    if (-not $Power) { return }
+    $domains = [ordered]@{ Cores = 'cores'; Gpu = 'iGPU'; Dram = 'DRAM' }
+    $parts = foreach ($name in $domains.Keys) {
+        if ($null -ne $Power.$name) { New-Segment ('{0} {1}' -f $domains[$name], (Format-Number $Power.$name '0.0')) 'DarkGray' }
+    }
+    Format-TextLine 'Power' -Value @(New-Segment ((Format-Number $Power.Watts '0.0') + ' W')) -Detail @(Join-Detail @($parts))
+}
+
+function Format-GpuLine {
+    # Dedicated memory on a discrete GPU, shared memory on an integrated one.
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Gpu)
+    if (-not $Gpu) { return }
+    $memory = @(
+        if ($Gpu.DedicatedBytes -gt 0) { New-Segment ((Format-Byte $Gpu.DedicatedBytes) + ' dedicated') }
+        elseif ($null -ne $Gpu.SharedBytes) { New-Segment ((Format-Byte $Gpu.SharedBytes) + ' shared') }
+    )
+    Format-MeterLine 'GPU' $Gpu.Percent -Color (Get-IntensityColor $Gpu.Percent) -Detail $memory
+}
+
+function Format-MemoryLine {
+    # Below 10 % available memory, Windows starts to page heavily.
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Memory)
+    if (-not $Memory) { return }
+    $unit = Get-ByteUnit $Memory.TotalBytes
+    $text = '{0} / {1} {2}' -f (Format-Number ($Memory.UsedBytes / $unit.Divisor) '0.0'), (Format-Number ($Memory.TotalBytes / $unit.Divisor) '0.0'), $unit.Name
+    Format-MeterLine 'Memory' $Memory.Percent -Color (Get-LevelColor $Memory.Percent -Warning 75 -Critical 90) -Detail @(New-Segment $text)
+}
+
+function Format-DiskLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Disk)
+    if (-not $Disk) { return }
+    $space = @(
+        if ($null -ne $Disk.FreeBytes) {
+            New-Segment ('{0} {1} free' -f $Disk.Drive, (Format-Byte $Disk.FreeBytes)) (Get-LevelColor $Disk.FreePercent -Warning 30 -Critical 10 -Below)
+        }
+    )
+    if ($null -eq $Disk.Percent) { return Format-TextLine 'Disk' -Value $space }
+    Format-MeterLine 'Disk' $Disk.Percent -Color (Get-IntensityColor $Disk.Percent) -Detail $space
+}
+
+function Format-NetworkLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Network)
+    if (-not $Network) { return }
+    $text = '{0} {1}   {2} {3}' -f $Script:Ui.Symbol.Down, (Format-Byte $Network.ReceivedBytesPerSecond '/s'), $Script:Ui.Symbol.Up, (Format-Byte $Network.SentBytesPerSecond '/s')
+    Format-TextLine 'Network' -Value @(New-Segment $text)
+}
+
+function Format-ThermalLine {
+    # Colored by what the firmware does about the heat, not by a temperature threshold.
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Thermal, [AllowNull()] $Cpu)
+    if (-not $Thermal) { return }
+    $limit = Get-PropertyValue $Cpu 'PerformanceLimit'
+    $state, $color = if ($Thermal.Throttled) { 'THROTTLING', 'Red' }
+    elseif ($null -ne $limit -and $limit -lt 100) { "performance limited to $limit %", 'Yellow' }
+    else { 'no throttling', '' }
+    Format-TextLine 'Thermal' -Value @(New-Segment ('{0} {1}C' -f (Format-Number $Thermal.Celsius), [char] 0x00B0) $color) -Detail @(New-Segment $state $color)
+}
+
+function Format-BatteryLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowNull()] $Battery)
+    if (-not $Battery) { return }
+    $charge = @(if ($null -ne $Battery.Percent) { New-Segment "$($Battery.Percent) %" (Get-ChargeColor $Battery) })
+    $state = if ($Battery.Charging) { New-Segment 'charging' 'Green' } elseif ($Battery.PowerOnline) { New-Segment 'on AC' } else { New-Segment 'on battery' }
+    $cycles = if ($null -ne $Battery.Cycles) { New-Segment ('{0} cycle{1}' -f $Battery.Cycles, ('s', '')[[int] ($Battery.Cycles -eq 1)]) } else { $null }
+    $health = if ($null -ne $Battery.Health) { New-Segment "health $($Battery.Health) %" (Get-LevelColor $Battery.Health -Warning 80 -Critical 50 -Below) } else { $null }
+    $detail = @(Join-Detail @($state, $cycles, $health))
+    if (-not $charge.Count) { return Format-TextLine 'Battery' -Value $detail }
+    Format-TextLine 'Battery' -Value $charge -Detail $detail
+}
+
+function Format-VerdictLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Mandatory, Position = 0)] $Pulse)
+    $verdict = $Pulse.Verdict
+    $text = if ($verdict.Detail) { "$($verdict.Message) $($Script:Ui.Symbol.Dot) $($verdict.Detail)" } else { $verdict.Message }
+    , @(New-Segment "  $text" (Get-VerdictColor $Pulse))
+}
+
+function Format-ProcessTable {
+    # Columns end at fixed positions; the GPU column only where Windows has GPU counters.
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Position = 0)][AllowEmptyCollection()][object[]] $Process = @(), [bool] $HasGpu)
+    if (-not $Process.Count) { return }
+    $header = '  Top processes'.PadRight(20) + 'CPU'.PadLeft(6) + 'Memory'.PadLeft(10)
+    if ($HasGpu) { $header += 'GPU'.PadLeft(8) }
+    , @(New-Segment $header 'DarkGray')
+    foreach ($item in $Process) {
+        $line = @(
+            New-Segment ('    ' + (Limit-Text $item.Name 16).PadRight(16))
+            New-Segment (Format-Percent $item.Cpu).PadLeft(6) (Get-IntensityColor $item.Cpu)
+            New-Segment (Format-Byte $item.MemoryBytes).PadLeft(10)
+        )
+        if ($HasGpu) { $line += New-Segment (Format-Percent $item.Gpu).PadLeft(8) (Get-IntensityColor $item.Gpu) }
+        , $line
+    }
+}
+
+function Add-PulseHistory {
+    # The values behind the sparklines, newest last.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable] $History, [Parameter(Mandatory)] $Pulse, [int] $Length = 30)
+    $values = @{ Cpu = Get-PropertyValue $Pulse.Cpu 'Percent'; Power = Get-PropertyValue $Pulse.Power 'Watts'; Thermal = Get-PropertyValue $Pulse.Thermal 'Celsius' }
+    foreach ($name in $values.Keys) {
+        if ($null -eq $values[$name]) { continue }
+        if (-not $History.ContainsKey($name)) { $History[$name] = New-Object Collections.Generic.List[double] }
+        $History[$name].Add($values[$name])
+        if ($History[$name].Count -gt $Length) { $History[$name].RemoveAt(0) }
+    }
+}
+
+function Format-Sparkline {
+    # CPU on a fixed 0-100 scale; power from zero, temperature over at least 10 degrees, so noise stays flat.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)][string] $Name, [Parameter(Mandatory, Position = 1)][double[]] $Value)
+    $range = $Value | Measure-Object -Minimum -Maximum
+    $low, $high = switch ($Name) {
+        'Cpu' { 0, 100 }
+        'Power' { 0, [math]::Max(1, $range.Maximum) }
+        default { $range.Minimum, [math]::Max($range.Minimum + 10, $range.Maximum) }
+    }
+    $glyph = $Script:Ui.Symbol.Spark
+    -join @(foreach ($item in $Value) { $glyph[[math]::Min(7, [math]::Max(0, [int] [math]::Floor(8 * ($item - $low) / ($high - $low))))] })
+}
+
+function Add-Sparkline {
+    # Appended in one column to the CPU, Power and Thermal lines.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][Collections.Specialized.OrderedDictionary] $Line, [AllowNull()][hashtable] $History)
+    if (-not $History -or -not $Script:Ui.Symbol.Spark) { return }
+    $names = @(foreach ($name in 'Cpu', 'Power', 'Thermal') { if ($null -ne $Line[$name] -and $History.ContainsKey($name)) { $name } })
+    $column = 0
+    foreach ($name in $names) { $column = [math]::Max($column, (Measure-LineWidth $Line[$name]) + 3) }
+    foreach ($name in $names) {
+        $padding = New-Segment (' ' * ($column - (Measure-LineWidth $Line[$name])))
+        $Line[$name] = @($Line[$name]) + @($padding, (New-Segment (Format-Sparkline $name $History[$name].ToArray()) 'DarkCyan'))
+    }
 }
 
 function Format-Header {
@@ -1003,14 +1393,34 @@ function Format-Header {
 }
 
 function Format-PulseView {
+    # Each measure this PC does not provide leaves its line out.
     [CmdletBinding()]
     [OutputType([Array])]
-    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][timespan] $Elapsed)
-    Format-Header $Pulse.Computer
+    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer, [AllowNull()][hashtable] $History)
+    $subtitle = @($Pulse.Computer)
+    if ($null -ne $Pulse.UptimeSeconds) { $subtitle += 'up ' + (Format-Uptime $Pulse.UptimeSeconds) }
+    Format-Header $subtitle
     , @()
-    if ($Pulse.Cpu) { Format-MeterLine 'CPU' $Pulse.Cpu.Percent -Detail @(Format-CpuDetail $Pulse.Cpu) }
+    Format-VerdictLine $Pulse
     , @()
-    , @(New-Segment "Sampled in $(Format-Duration $Elapsed)." 'DarkGray')
+    $lines = [ordered]@{
+        Cpu     = Format-CpuLine $Pulse.Cpu
+        Power   = Format-PowerLine $Pulse.Power
+        Gpu     = Format-GpuLine $Pulse.Gpu
+        Memory  = Format-MemoryLine $Pulse.Memory
+        Disk    = Format-DiskLine $Pulse.Disk
+        Network = Format-NetworkLine $Pulse.Network
+        Thermal = Format-ThermalLine $Pulse.Thermal -Cpu $Pulse.Cpu
+        Battery = Format-BatteryLine $Pulse.Battery
+    }
+    Add-Sparkline -Line $lines -History $History
+    foreach ($line in $lines.Values) { if ($null -ne $line) { , $line } }
+    if ($Pulse.Processes.Count) {
+        , @()
+        Format-ProcessTable $Pulse.Processes -HasGpu ($null -ne $Pulse.Gpu)
+    }
+    , @()
+    , @(New-Segment $Footer 'DarkGray')
 }
 
 #endregion
@@ -1106,6 +1516,7 @@ function Test-CliRequest {
     if ($Request.Top -and -not (Test-CliNumber $Request.Top -Minimum 0 -Maximum 100 -Integer)) { return "invalid process count '$($Request.Top)' (use 0 to 100)" }
     if ($Request.Sort -and @('cpu', 'memory', 'gpu') -notcontains $Request.Sort) { return "invalid sort column '$($Request.Sort)' (use cpu, memory or gpu)" }
     if ($Request.Watch -and $Request.Json) { return '--watch and --json cannot be used together' }
+    if ($Request.Watch -and $Request.Quiet) { return '--watch and --quiet cannot be used together' }
     $accepted = (Get-CliCommand)[$Request.Command]
     if ($Request.Arguments.Count -gt $accepted) { return "unexpected argument '$($Request.Arguments[$accepted])'" }
     ''
@@ -1180,20 +1591,106 @@ Exit codes
 #endregion
 #region Command handlers
 
+function Get-ShowOption {
+    # Values from the command line, or the defaults. The parser has already checked them.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)] $Request)
+    @{
+        Top      = if ($Request.Top) { [int] $Request.Top } else { $Script:Config.DefaultTop }
+        Sort     = if ($Request.Sort) { $Request.Sort.ToLowerInvariant() } else { $Script:Config.DefaultSort }
+        Interval = if ($Request.Interval) { [double]::Parse($Request.Interval, [Globalization.CultureInfo]::InvariantCulture) } else { $Script:Config.DefaultInterval }
+    }
+}
+
 function Invoke-CliShow {
     [CmdletBinding()]
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
+    if ($Request.Watch) { return Invoke-CliWatch -Request $Request }
+    $option = Get-ShowOption $Request
     if (-not $Request.Json) { Show-UiProgress 'Sampling...' }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    try { $pulse = Get-SystemPulse } finally { Hide-UiProgress }
+    $warmUp = if ($Request.Json) { { param($Pulse) $Pulse | ConvertTo-Json -Depth 6 } }
+    else { { param($Pulse) ConvertTo-TerminalText -Line @(Format-PulseView -Pulse $Pulse -Footer 'Sampled') -Color $Script:Ui.Color } }
+    try { $pulse = Read-SystemPulse -SampleMilliseconds $Script:Config.SampleMs -Top $option.Top -Sort $option.Sort -WarmUp $warmUp } finally { Hide-UiProgress }
     if (-not $pulse.Cpu) {
         # The processor counters exist on every Windows: without them, the counter registry is damaged.
         Write-UiError 'Windows performance counters are not available.' -Hint 'Rebuild them from an administrator prompt: winmgmt /resyncperf'
         return 1
     }
     if ($Request.Json) { Write-UiRaw ($pulse | ConvertTo-Json -Depth 6); return 0 }
-    Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Elapsed $watch.Elapsed)
+    Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Footer "Sampled in $(Format-Duration $watch.Elapsed).")
+    0
+}
+
+function Read-WatchPulse {
+    # In the watch loop, the previous frame's read is the first read of the next one.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([AllowNull()] $Session, [Parameter(Mandatory)][hashtable] $Previous, [Parameter(Mandatory)][hashtable] $Option, [Parameter(Mandatory)][hashtable] $Cache)
+    $current = Read-PulseSample -Session $Session -Classes (Get-RawClass)
+    $classes = Get-InstantClass
+    # The battery ID only keys the cached design capacity, which the first frame has read.
+    if ($Cache.ContainsKey('BatteryDesign')) { $classes.Remove('BatteryId') }
+    $instant = Read-PulseSample -Session $Session -Classes $classes
+    Add-PulseContext -Instant $instant -StateFile $Script:Config.StateFile -Cache $Cache
+    @{ Sample = $current; Pulse = ConvertTo-Pulse -First $Previous -Second $current -Instant $instant -Top $Option.Top -Sort $Option.Sort -ExcludeProcess $PID }
+}
+
+function Wait-WatchFrame {
+    # Draws the frame, then waits for the next one. Redraws at once when the window is resized.
+    # Returns $false when the user quits.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowEmptyCollection()][object[]] $Line = @(), [Parameter(Mandatory)][int] $Milliseconds)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $drawn = ''
+    while ($true) {
+        $size = Get-UiWindowSize
+        if ("$($size.Width)x$($size.Height)" -ne $drawn) {
+            Write-UiRaw (ConvertTo-ScreenText -Line $Line -Width $size.Width -Height $size.Height -Color $Script:Ui.Color) -NoNewline
+            $drawn = "$($size.Width)x$($size.Height)"
+        }
+        if (Test-UiQuitKey @(Read-UiKey)) { return $false }
+        if ($clock.ElapsedMilliseconds -ge $Milliseconds) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+function Invoke-CliWatch {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)] $Request)
+    if (-not (Test-UiWatchable)) {
+        Write-UiError '--watch needs an interactive terminal.' -Hint 'Run syspulse without --watch to print a single snapshot.'
+        return 1
+    }
+    $option = Get-ShowOption $Request
+    $footer = 'Every {0} s {1} q to quit' -f (Format-Number $option.Interval '0.#'), $Script:Ui.Symbol.Dot
+    $history = @{}
+    $cache = @{}
+    $session = New-PulseSession
+    $control = Set-UiControlC $true
+    Enter-UiScreen
+    try {
+        Show-UiProgress 'Sampling...'
+        $previous = Read-PulseSample -Session $session -Classes (Get-RawClass)
+        Start-Sleep -Milliseconds $Script:Config.SampleMs
+        do {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $frame = Read-WatchPulse -Session $session -Previous $previous -Option $option -Cache $cache
+            $previous = $frame.Sample
+            Add-PulseHistory -History $history -Pulse $frame.Pulse
+            Hide-UiProgress
+            $lines = @(Format-PulseView -Pulse $frame.Pulse -Footer $footer -History $history)
+        } while (Wait-WatchFrame -Line $lines -Milliseconds ($option.Interval * 1000 - $clock.ElapsedMilliseconds))
+    } finally {
+        Hide-UiProgress
+        Exit-UiScreen
+        $null = Set-UiControlC $control
+        if ($session) { Remove-CimSession -CimSession $session -ErrorAction SilentlyContinue }
+    }
     0
 }
 
@@ -1202,10 +1699,10 @@ function Get-VersionInfo {
     [OutputType([pscustomobject])]
     param()
     [pscustomobject]@{
-        name       = 'syspulse'
-        version    = $Script:Config.Version
-        windows    = Get-OsVersion
-        powershell = $PSVersionTable.PSVersion.ToString()
+        Name       = 'syspulse'
+        Version    = $Script:Config.Version
+        Windows    = Get-OsVersion
+        PowerShell = $PSVersionTable.PSVersion.ToString()
     }
 }
 
@@ -1215,7 +1712,7 @@ function Invoke-CliVersion {
     param([Parameter(Mandatory)] $Request)
     $info = Get-VersionInfo
     if ($Request.Json) { Write-UiRaw ($info | ConvertTo-Json); return 0 }
-    Write-UiLine -Text "syspulse $($info.version)", " (Windows $($info.windows), PowerShell $($info.powershell))" -Color 'Cyan', 'DarkGray'
+    Write-UiLine -Text "syspulse $($info.Version)", " (Windows $($info.Windows), PowerShell $($info.PowerShell))" -Color 'Cyan', 'DarkGray'
     0
 }
 
@@ -1263,6 +1760,15 @@ function Get-SystemPulse {
         [ValidateRange(0, 100)][int] $Top = $Script:Config.DefaultTop,
         [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = $Script:Config.DefaultSort
     )
+    Read-SystemPulse -SampleMilliseconds $SampleMilliseconds -Top $Top -Sort $Sort
+}
+
+function Read-SystemPulse {
+    # PowerShell compiles code on first use. A dry run during the wait between the two reads, on a pulse
+    # made of the first read only, makes the conversion fast, and the work passed as -WarmUp too.
+    [CmdletBinding()]
+    [OutputType('Syspulse.Pulse')]
+    param([int] $SampleMilliseconds, [int] $Top, [string] $Sort, [scriptblock] $WarmUp = {})
     $classes = Get-RawClass
     $session = New-PulseSession
     try {
@@ -1270,13 +1776,12 @@ function Get-SystemPulse {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $instant = Read-PulseSample -Session $session -Classes (Get-InstantClass)
         Add-PulseContext -Instant $instant -StateFile $Script:Config.StateFile
-        # PowerShell compiles code on first use: a dry run during the wait makes the real conversion fast.
-        $null = ConvertTo-Pulse -First $first -Second $first -Instant $instant
+        $null = & $WarmUp (ConvertTo-Pulse -First $first -Second $first -Instant $instant)
         $wait = $SampleMilliseconds - [int] $clock.ElapsedMilliseconds
         if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
         $second = Read-PulseSample -Session $session -Classes $classes
     } finally { if ($session) { Remove-CimSession -CimSession $session -ErrorAction SilentlyContinue } }
-    ConvertTo-Pulse -First $first -Second $second -Instant $instant -Top $Top -Sort $Sort
+    ConvertTo-Pulse -First $first -Second $second -Instant $instant -Top $Top -Sort $Sort -ExcludeProcess $PID
 }
 
 function Invoke-SyspulseCli {
@@ -1313,8 +1818,12 @@ function Invoke-SyspulseCli {
 
 #endregion
 
-# The module object reports version 0.0 while loading, so read it from the manifest.
 $Script:ModuleRoot = $PSScriptRoot
+$Script:AnsiCode   = @{
+    Black = 30; DarkRed = 31; DarkGreen = 32; DarkYellow = 33; DarkBlue = 34; DarkMagenta = 35; DarkCyan = 36; Gray = 37
+    DarkGray = 90; Red = 91; Green = 92; Yellow = 93; Blue = 94; Magenta = 95; Cyan = 96; White = 97
+}
+# The module object reports version 0.0 while loading, so read it from the manifest.
 $Script:Config = Get-SyspulseConfig -Version (Get-ManifestVersion (Join-Path $PSScriptRoot 'syspulse.psd1'))
 $Script:Ui     = Get-UiTheme -NoColor
 
