@@ -1498,7 +1498,7 @@ function Format-PulseView {
     # Each measure this PC does not provide leaves its line out.
     [CmdletBinding()]
     [OutputType([Array])]
-    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer, [string] $Notice = '')
+    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer, [hashtable] $Notice = $null)
     $subtitle = @($Pulse.Computer)
     if ($null -ne $Pulse.UptimeSeconds) { $subtitle += 'up ' + (Format-Uptime $Pulse.UptimeSeconds) }
     Format-Header $subtitle
@@ -1522,7 +1522,7 @@ function Format-PulseView {
         Format-ProcessTable $Pulse.Processes -HasGpu ($null -ne $Pulse.Gpu)
     }
     , @()
-    if ($Notice) { , @(New-Segment $Notice 'Cyan') }
+    if ($Notice) { , @($Notice) }
     , @(New-Segment $Footer 'DarkGray')
 }
 
@@ -2353,19 +2353,20 @@ function Invoke-UpdateCheck {
 
 function Get-UpdateNotice {
     # Shown once. 'updated' waits for the new version to run; a notice about an older version is dropped.
+    # A segment: an update that went well is green, a version still to install is a call to action, in Cyan.
     [CmdletBinding()]
-    [OutputType([string])]
+    [OutputType([hashtable])]
     param()
     $notice = Get-PropertyValue (Read-PulseState $Script:Config.StateFile) 'Notice'
     $version = [string] (Get-PropertyValue $notice 'Version') -as [version]
-    if (-not $version) { return '' }
+    if (-not $version) { return $null }
     $current = [version] $Script:Config.Version
     $kind = Get-PropertyValue $notice 'Kind'
-    if ($kind -eq 'updated' -and $version -gt $current) { return '' }
+    if ($kind -eq 'updated' -and $version -gt $current) { return $null }
     Save-PulseState $Script:Config.StateFile -Name 'Notice' -Value $null
-    if ($kind -eq 'updated' -and $version -eq $current) { return "syspulse was updated to $version. What's new: $(Get-ChangelogUri -Version $version -Date (Get-PropertyValue $notice 'Date'))" }
-    if ($kind -eq 'available' -and $version -gt $current) { return "syspulse $version is available. Run 'syspulse update'." }
-    ''
+    if ($kind -eq 'updated' -and $version -eq $current) { return New-Segment "syspulse was updated to $version. What's new: $(Get-ChangelogUri -Version $version -Date (Get-PropertyValue $notice 'Date'))" 'Green' }
+    if ($kind -eq 'available' -and $version -gt $current) { return New-Segment "syspulse $version is available. Run 'syspulse update'." 'Cyan' }
+    $null
 }
 
 function Get-ChangelogUri {
@@ -2414,7 +2415,7 @@ function Invoke-CliShow {
         return 1
     }
     if ($Request.Json) { Write-UiRaw ($pulse | ConvertTo-Json -Depth 6); return 0 }
-    $notice = if ($Script:Ui.Interactive) { Get-UpdateNotice } else { '' }
+    $notice = if ($Script:Ui.Interactive) { Get-UpdateNotice } else { $null }
     Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Footer "Sampled in $(Format-Duration $watch.Elapsed)" -Notice $notice)
     0
 }
@@ -2514,9 +2515,12 @@ function Invoke-CliHelp {
     [CmdletBinding()]
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
+    # What you type is in Cyan, as in the other calls to action. Headings and terms stay uncolored.
+    $typed = @('Usage', 'Commands', 'Options', 'Examples')
+    $section = ''
     $lines = foreach ($line in Get-CliHelpText) {
-        if ($line -cmatch '^[A-Z][a-z ]*$') { , @(New-Segment $line 'Yellow') }
-        elseif ($line -match '^(  \S.*?\s{2,})(\S.*)$') { , @((New-Segment $Matches[1] 'Green'), (New-Segment $Matches[2])) }
+        if ($line -cmatch '^[A-Z][a-z ]*$') { $section = $line }
+        if ($typed -contains $section -and $line -match '^(\s+\S.*?)(\s{2,}\S.*)?$') { , @((New-Segment $Matches[1] 'Cyan'), (New-Segment ([string] $Matches[2]))) }
         else { , @(New-Segment $line) }
     }
     Write-UiFrame -Line @(@(Format-Header) + $lines)

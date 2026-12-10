@@ -1,6 +1,6 @@
 ﻿@{
     RootModule           = 'syspulse.psm1'
-    ModuleVersion        = '1.0.0'
+    ModuleVersion        = '1.0.1'
     GUID                 = '3e8b51c4-7d2a-4f19-9a6e-0c5d8f2b7e14'
     Author               = 'Maxime Biedrzycki'
     Copyright            = '(c) 2026 Maxime Biedrzycki'
