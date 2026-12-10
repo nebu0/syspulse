@@ -458,14 +458,15 @@ function Get-GpuMeasure {
 
 function Get-ProcessMeasure {
     # Grouped by name like the Task Manager apps (instances are named chrome, chrome#1...).
-    # Memory is the private working set, the Memory column of Task Manager. The measuring process can be left out.
+    # Memory is the private working set, the Memory column of Task Manager. The measuring process is named syspulse, or left out.
     [CmdletBinding()]
     param(
         [AllowNull()][AllowEmptyCollection()][object[]] $First = @(),
         [AllowNull()][AllowEmptyCollection()][object[]] $Second = @(),
         [Parameter(Mandatory)][int] $ProcessorCount,
         [AllowNull()] $GpuLoad,
-        [int] $ExcludeId = -1
+        [int] $SelfId = -1,
+        [switch] $HideSelf
     )
     $skip = @{ '_Total' = $true; 'Idle' = $true }
     $before = @{}
@@ -473,8 +474,9 @@ function Get-ProcessMeasure {
     $apps = @{}
     $owner = @{}
     foreach ($item in $Second) {
-        if ($null -eq $item -or $skip.ContainsKey([string] $item.Name) -or $item.IDProcess -eq $ExcludeId) { continue }
+        if ($null -eq $item -or $skip.ContainsKey([string] $item.Name)) { continue }
         $name = $item.Name -replace '#\d+$'
+        if ($item.IDProcess -eq $SelfId) { if ($HideSelf) { continue }; $name = 'syspulse' }
         if (-not $apps.ContainsKey($name)) { $apps[$name] = @{ Name = $name; Cpu = 0.0; Memory = 0.0; Engines = @{} } }
         $app = $apps[$name]
         $owner[[int] $item.IDProcess] = $app
@@ -708,14 +710,24 @@ function New-Verdict {
 function Get-ThermalVerdict {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Pulse)
-    if ($Pulse.Thermal -and $Pulse.Thermal.Throttled) { New-Verdict -Rule 'thermal' -Severity 'critical' -Message 'CPU throttled by heat' }
+    if ($Pulse.Thermal -and $Pulse.Thermal.Throttled) { New-Verdict -Rule 'thermal' -Severity 'critical' -Message 'Thermal throttling' }
+}
+
+function Get-LimitCause {
+    # Windows documents no reason for a performance limit. Running on battery is the one cause known for sure.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] $Pulse)
+    $battery = Get-PropertyValue $Pulse 'Battery'
+    if ($battery -and -not $battery.PowerOnline) { return 'on battery' }
+    ''
 }
 
 function Get-LimitVerdict {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Pulse)
     $limit = Get-PropertyValue $Pulse.Cpu 'PerformanceLimit'
-    if ($null -ne $limit -and $limit -lt 100) { New-Verdict -Rule 'limit' -Severity 'warning' -Message 'CPU performance limited' }
+    if ($null -ne $limit -and $limit -lt 100) { New-Verdict -Rule 'limit' -Severity 'warning' -Message 'CPU performance limited' -Detail (Get-LimitCause $Pulse) }
 }
 
 function Get-CpuVerdict {
@@ -726,20 +738,20 @@ function Get-CpuVerdict {
     $top = @(Select-TopProcess $Process -Top 1 -Sort cpu)
     $detail = if ($top.Count) { 'top: {0} {1} %' -f $top[0].Name, [math]::Round($top[0].Cpu) } else { '' }
     $severity = if ($percent -ge 90) { 'critical' } else { 'warning' }
-    New-Verdict -Rule 'cpu' -Severity $severity -Message 'High CPU load' -Detail $detail
+    New-Verdict -Rule 'cpu' -Severity $severity -Message 'High CPU usage' -Detail $detail
 }
 
 function Get-MemoryVerdict {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Pulse)
-    if ((Get-PropertyValue $Pulse.Memory 'Percent') -ge 90) { New-Verdict -Rule 'memory' -Severity 'critical' -Message 'Memory pressure' }
+    if ((Get-PropertyValue $Pulse.Memory 'Percent') -ge 90) { New-Verdict -Rule 'memory' -Severity 'critical' -Message 'Low memory' }
 }
 
 function Get-DiskVerdict {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Pulse)
     $free = Get-PropertyValue $Pulse.Disk 'FreePercent'
-    if ($null -ne $free -and $free -lt 10) { New-Verdict -Rule 'disk' -Severity 'critical' -Message "Disk $($Pulse.Disk.Drive) almost full" }
+    if ($null -ne $free -and $free -lt 10) { New-Verdict -Rule 'disk' -Severity 'critical' -Message "Low disk space on $($Pulse.Disk.Drive)" }
 }
 
 function Get-BatteryVerdict {
@@ -749,7 +761,7 @@ function Get-BatteryVerdict {
     $battery = $Pulse.Battery
     if (-not $battery -or $battery.PowerOnline -or $null -eq $battery.Percent -or $battery.Percent -gt 20) { return }
     $severity = if ($null -ne $battery.LowLevel -and $battery.Percent -le $battery.LowLevel) { 'critical' } else { 'warning' }
-    New-Verdict -Rule 'battery' -Severity $severity -Message 'Battery low'
+    New-Verdict -Rule 'battery' -Severity $severity -Message 'Low battery'
 }
 
 function Get-PulseVerdict {
@@ -784,13 +796,14 @@ function ConvertTo-Pulse {
         [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = 'cpu',
         [string] $Computer = $env:COMPUTERNAME,
         [datetime] $Time = (Get-Date),
-        [int] $ExcludeProcess = -1
+        [int] $SelfProcess = -1,
+        [switch] $HideSelf
     )
     $software = @(Get-SoftwareAdapter $Instant['GpuMemory'])
     $adapters = @(foreach ($adapter in $Instant['GpuMemory']) { if ($null -ne $adapter) { $adapter } })
     $hasGpu = (Test-Instance $Second['GpuEngine']) -or $adapters.Count -gt $software.Count
     $gpuLoad = if ($hasGpu) { Get-GpuEngineLoad $First['GpuEngine'] $Second['GpuEngine'] -Exclude $software } else { $null }
-    $processes = @(Get-ProcessMeasure $First['Process'] $Second['Process'] -ProcessorCount $ProcessorCount -GpuLoad $gpuLoad -ExcludeId $ExcludeProcess)
+    $processes = @(Get-ProcessMeasure $First['Process'] $Second['Process'] -ProcessorCount $ProcessorCount -GpuLoad $gpuLoad -SelfId $SelfProcess -HideSelf:$HideSelf)
     $pulse = [pscustomobject]@{
         PSTypeName    = 'Syspulse.Pulse'
         SchemaVersion = 1
@@ -828,7 +841,7 @@ function Get-UiTheme {
     )
     $symbols = @{
         Dot = [string] [char] 0x00B7; Full = [string] [char] 0x2588; Empty = [string] [char] 0x2591
-        Down = [string] [char] 0x2193; Up = [string] [char] 0x2191; Ellipsis = [string] [char] 0x2026
+        Ellipsis = [string] [char] 0x2026
     }
     if ($Environment['WT_SESSION'] -or $Environment['TERM_PROGRAM'] -or $Environment['ConEmuANSI'] -eq 'ON') {
         $symbols += @{ Applied = [string] [char] 0x2713; Skipped = [string] [char] 0x2022; Failed = [string] [char] 0x2717 }
@@ -976,6 +989,18 @@ function Get-ByteUnit {
     $index = 0
     while ($Bytes -ge 1024 -and $index -lt 4) { $Bytes /= 1024; $index++ }
     @{ Divisor = [math]::Pow(1024, $index); Name = @('B', 'KB', 'MB', 'GB', 'TB')[$index] }
+}
+
+function Format-BitRate {
+    # Network speed in bits per second, decimal units, as Task Manager shows it.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, Position = 0)][double] $BytesPerSecond)
+    $bits = $BytesPerSecond * 8
+    $index = 0
+    while ($bits -ge 1000 -and $index -lt 3) { $bits /= 1000; $index++ }
+    $format = if ($index -eq 0 -or $bits -ge 99.95) { '0' } else { '0.0' }
+    '{0} {1}' -f (Format-Number $bits $format), @('bps', 'Kbps', 'Mbps', 'Gbps')[$index]
 }
 
 function Format-Percent {
@@ -1192,9 +1217,11 @@ function Format-MeterLine {
         [Parameter(Mandatory, Position = 0)][string] $Label,
         [Parameter(Mandatory, Position = 1)][double] $Percent,
         [string] $Color = '',
+        [string] $Suffix = '',
         [AllowEmptyCollection()][object[]] $Detail = @()
     )
     $value = @(Format-Bar -Percent $Percent -Width $Script:Config.BarWidth -Color $Color) + @(New-Segment (' {0,3} %' -f (Format-Number $Percent)) $Color)
+    if ($Suffix) { $value += New-Segment $Suffix }
     Format-TextLine $Label -Value $value -Detail $Detail
 }
 
@@ -1202,9 +1229,11 @@ function Format-CpuDetail {
     [CmdletBinding()]
     [OutputType([Array])]
     param([Parameter(Mandatory)] $Cpu)
+    # Any speed above the base speed is boost (Intel Turbo Boost, AMD Precision Boost).
     if (-not $Cpu.FrequencyMHz) { return }
-    New-Segment ('{0} GHz' -f (Format-Number ($Cpu.FrequencyMHz / 1000) '0.00'))
-    if ($Cpu.BaseMHz) { New-Segment ('  (base {0})' -f (Format-Number ($Cpu.BaseMHz / 1000) '0.00')) 'DarkGray' }
+    $boost = if ($Cpu.BaseMHz -and $Cpu.FrequencyMHz -gt $Cpu.BaseMHz) { ' boost' } else { '' }
+    New-Segment ('{0} GHz{1}' -f (Format-Number ($Cpu.FrequencyMHz / 1000) '0.00'), $boost)
+    if ($Cpu.BaseMHz) { New-Segment (' (base speed {0} GHz)' -f (Format-Number ($Cpu.BaseMHz / 1000) '0.00')) 'DarkGray' }
 }
 
 function Format-CpuLine {
@@ -1216,16 +1245,18 @@ function Format-CpuLine {
 }
 
 function Format-PowerLine {
-    # RAPL domains: PP0 is the cores, PP1 the integrated GPU.
+    # RAPL domains: the package is the whole processor, PP0 its cores and PP1 its built-in graphics.
+    # DRAM is the memory, outside the package.
     [CmdletBinding()]
     [OutputType([Array])]
     param([Parameter(Position = 0)][AllowNull()] $Power)
     if (-not $Power) { return }
-    $domains = [ordered]@{ Cores = 'cores'; Gpu = 'iGPU'; Dram = 'DRAM' }
-    $parts = foreach ($name in $domains.Keys) {
-        if ($null -ne $Power.$name) { New-Segment ('{0} {1}' -f $domains[$name], (Format-Number $Power.$name '0.0')) 'DarkGray' }
-    }
-    Format-TextLine 'Power' -Value @(New-Segment ((Format-Number $Power.Watts '0.0') + ' W')) -Detail @(Join-Detail @($parts))
+    $domains = [ordered]@{ Cores = 'cores'; Gpu = 'built-in graphics' }
+    $parts = @(foreach ($name in $domains.Keys) { if ($null -ne $Power.$name) { '{0} {1} W' -f $domains[$name], (Format-Number $Power.$name '0.0') } })
+    $value = @(New-Segment ('CPU {0} W' -f (Format-Number $Power.Watts '0.0')))
+    if ($parts.Count) { $value += New-Segment (' ({0})' -f ($parts -join ', ')) 'DarkGray' }
+    $memory = @(if ($null -ne $Power.Dram) { New-Segment ('RAM {0} W' -f (Format-Number $Power.Dram '0.0')) })
+    Format-TextLine 'Power' -Value $value -Detail $memory
 }
 
 function Format-GpuLine {
@@ -1235,8 +1266,8 @@ function Format-GpuLine {
     param([Parameter(Position = 0)][AllowNull()] $Gpu)
     if (-not $Gpu) { return }
     $memory = @(
-        if ($Gpu.DedicatedBytes -gt 0) { New-Segment ((Format-Byte $Gpu.DedicatedBytes) + ' dedicated') }
-        elseif ($null -ne $Gpu.SharedBytes) { New-Segment ((Format-Byte $Gpu.SharedBytes) + ' shared') }
+        if ($Gpu.DedicatedBytes -gt 0) { New-Segment ((Format-Byte $Gpu.DedicatedBytes) + ' dedicated GPU memory') }
+        elseif ($null -ne $Gpu.SharedBytes) { New-Segment ((Format-Byte $Gpu.SharedBytes) + ' shared GPU memory') }
     )
     Format-MeterLine 'GPU' $Gpu.Percent -Color (Get-IntensityColor $Gpu.Percent) -Detail $memory
 }
@@ -1259,11 +1290,12 @@ function Format-DiskLine {
     if (-not $Disk) { return }
     $space = @(
         if ($null -ne $Disk.FreeBytes) {
-            New-Segment ('{0} {1} free' -f $Disk.Drive, (Format-Byte $Disk.FreeBytes)) (Get-LevelColor $Disk.FreePercent -Warning 30 -Critical 10 -Below)
+            $total = if ($Disk.TotalBytes) { ' of ' + (Format-Byte $Disk.TotalBytes) } else { '' }
+            New-Segment ('{0} {1} free{2}' -f $Disk.Drive, (Format-Byte $Disk.FreeBytes), $total) (Get-LevelColor $Disk.FreePercent -Warning 30 -Critical 10 -Below)
         }
     )
     if ($null -eq $Disk.Percent) { return Format-TextLine 'Disk' -Value $space }
-    Format-MeterLine 'Disk' $Disk.Percent -Color (Get-IntensityColor $Disk.Percent) -Detail $space
+    Format-MeterLine 'Disk' $Disk.Percent -Suffix ' active time' -Color (Get-IntensityColor $Disk.Percent) -Detail $space
 }
 
 function Format-NetworkLine {
@@ -1271,7 +1303,7 @@ function Format-NetworkLine {
     [OutputType([Array])]
     param([Parameter(Position = 0)][AllowNull()] $Network)
     if (-not $Network) { return }
-    $text = '{0} {1}   {2} {3}' -f $Script:Ui.Symbol.Down, (Format-Byte $Network.ReceivedBytesPerSecond '/s'), $Script:Ui.Symbol.Up, (Format-Byte $Network.SentBytesPerSecond '/s')
+    $text = 'receive {0} {1} send {2}' -f (Format-BitRate $Network.ReceivedBytesPerSecond), $Script:Ui.Symbol.Dot, (Format-BitRate $Network.SentBytesPerSecond)
     Format-TextLine 'Network' -Value @(New-Segment $text)
 }
 
@@ -1279,11 +1311,12 @@ function Format-ThermalLine {
     # Colored by what the firmware does about the heat, not by a temperature threshold.
     [CmdletBinding()]
     [OutputType([Array])]
-    param([Parameter(Position = 0)][AllowNull()] $Thermal, [AllowNull()] $Cpu)
+    param([Parameter(Position = 0)][AllowNull()] $Thermal, [AllowNull()] $Cpu, [string] $Cause = '')
     if (-not $Thermal) { return }
     $limit = Get-PropertyValue $Cpu 'PerformanceLimit'
-    $state, $color = if ($Thermal.Throttled) { 'THROTTLING', 'Red' }
-    elseif ($null -ne $limit -and $limit -lt 100) { "performance limited to $limit %", 'Yellow' }
+    $because = if ($Cause) { " ($Cause)" } else { '' }
+    $state, $color = if ($Thermal.Throttled) { 'thermal throttling', 'Red' }
+    elseif ($null -ne $limit -and $limit -lt 100) { "performance limited to $limit %$because", 'Yellow' }
     else { 'no throttling', '' }
     Format-TextLine 'Thermal' -Value @(New-Segment ('{0} {1}C' -f (Format-Number $Thermal.Celsius), [char] 0x00B0) $color) -Detail @(New-Segment $state $color)
 }
@@ -1294,7 +1327,7 @@ function Format-BatteryLine {
     param([Parameter(Position = 0)][AllowNull()] $Battery)
     if (-not $Battery) { return }
     $charge = @(if ($null -ne $Battery.Percent) { New-Segment "$($Battery.Percent) %" (Get-ChargeColor $Battery) })
-    $state = if ($Battery.Charging) { New-Segment 'charging' 'Green' } elseif ($Battery.PowerOnline) { New-Segment 'on AC' } else { New-Segment 'on battery' }
+    $state = if ($Battery.Charging) { New-Segment 'charging' 'Green' } elseif ($Battery.PowerOnline) { New-Segment 'plugged in' } else { New-Segment 'on battery' }
     $cycles = if ($null -ne $Battery.Cycles) { New-Segment ('{0} cycle{1}' -f $Battery.Cycles, ('s', '')[[int] ($Battery.Cycles -eq 1)]) } else { $null }
     $health = if ($null -ne $Battery.Health) { New-Segment "health $($Battery.Health) %" (Get-LevelColor $Battery.Health -Warning 80 -Critical 50 -Below) } else { $null }
     $detail = @(Join-Detail @($state, $cycles, $health))
@@ -1307,7 +1340,7 @@ function Format-VerdictLine {
     [OutputType([Array])]
     param([Parameter(Mandatory, Position = 0)] $Pulse)
     $verdict = $Pulse.Verdict
-    $text = if ($verdict.Detail) { "$($verdict.Message) $($Script:Ui.Symbol.Dot) $($verdict.Detail)" } else { $verdict.Message }
+    $text = if ($verdict.Detail) { "$($verdict.Message) ($($verdict.Detail))" } else { $verdict.Message }
     , @(New-Segment "  $text" (Get-VerdictColor $Pulse))
 }
 
@@ -1336,7 +1369,7 @@ function Format-Header {
     [OutputType([Array])]
     param([AllowEmptyCollection()][string[]] $Subtitle = @())
     $line = @((New-Segment 'syspulse' 'Cyan'), (New-Segment " $($Script:Config.Version)" 'DarkGray'))
-    foreach ($part in $Subtitle) { $line += New-Segment "  $($Script:Ui.Symbol.Dot)  $part" 'DarkGray' }
+    foreach ($part in $Subtitle) { $line += New-Segment " $($Script:Ui.Symbol.Dot) $part" 'DarkGray' }
     , $line
 }
 
@@ -1351,13 +1384,17 @@ function Format-PulseView {
     , @()
     Format-VerdictLine $Pulse
     , @()
+    # Load first, in the order of Task Manager, then energy and heat.
     Format-CpuLine $Pulse.Cpu
-    Format-PowerLine $Pulse.Power
-    Format-GpuLine $Pulse.Gpu
     Format-MemoryLine $Pulse.Memory
     Format-DiskLine $Pulse.Disk
     Format-NetworkLine $Pulse.Network
-    Format-ThermalLine $Pulse.Thermal -Cpu $Pulse.Cpu
+    Format-GpuLine $Pulse.Gpu
+    $load = Test-Instance @($Pulse.Cpu, $Pulse.Memory, $Pulse.Disk, $Pulse.Network, $Pulse.Gpu)
+    $energy = Test-Instance @($Pulse.Power, $Pulse.Thermal, $Pulse.Battery)
+    if ($load -and $energy) { , @() }
+    Format-PowerLine $Pulse.Power
+    Format-ThermalLine $Pulse.Thermal -Cpu $Pulse.Cpu -Cause (Get-LimitCause $Pulse)
     Format-BatteryLine $Pulse.Battery
     if ($Pulse.Processes.Count) {
         , @()
@@ -1511,9 +1548,9 @@ Commands
   help                      Show this help
 
 Options
-  -w, --watch               Refresh until you press q or Ctrl+C
+  -w, --watch               Refresh until you press q, Esc or Ctrl+C
   -i, --interval <s>        Seconds between refreshes (default: 2)
-  -n, --top <n>             Number of processes to list (default: 5, 0 hides them)
+  -n, --top <n>             Processes to list (default: 5, 0 hides them)
   -s, --sort <column>       Sort processes by cpu (default), memory or gpu
       --json                Machine-readable output
       --no-color            Disable colors (NO_COLOR is honored too)
@@ -1527,6 +1564,23 @@ Examples
   syspulse --json | ConvertFrom-Json
   syspulse config Interval 1
 
+Reading the output
+  CPU                       Utilization and current speed. A speed above the
+                            base speed means that the CPU is boosting.
+  Memory                    Memory in use, as in Task Manager.
+  Disk                      Active time of the busiest disk, and free space
+                            on the system drive.
+  Network                   Data received and sent per second, all network
+                            adapters together.
+  GPU                       Utilization of the busiest GPU engine, and the
+                            GPU memory in use.
+  Power                     Power drawn by the processor, which all ends up
+                            as heat. Cores and built-in graphics are part of
+                            it; memory (RAM) is measured separately.
+  Thermal                   Hottest temperature sensor, and whether the CPU
+                            is slowed down to cool it.
+  Battery                   Charge, charge cycles, and health: full charge
+                            capacity compared with when new.
 Exit codes
   0 success, 1 failure, 2 usage error
 '@ -split "`r?`n"
@@ -1579,7 +1633,7 @@ function Read-WatchPulse {
     if ($Cache.ContainsKey('BatteryDesign')) { $classes.Remove('BatteryId') }
     $instant = Read-PulseSample -Session $Session -Classes $classes
     Add-PulseContext -Instant $instant -StateFile $Script:Config.StateFile -Cache $Cache
-    @{ Sample = $current; Pulse = ConvertTo-Pulse -First $Previous -Second $current -Instant $instant -Top $Option.Top -Sort $Option.Sort -ExcludeProcess $PID }
+    @{ Sample = $current; Pulse = ConvertTo-Pulse -First $Previous -Second $current -Instant $instant -Top $Option.Top -Sort $Option.Sort -SelfProcess $PID }
 }
 
 function Wait-WatchFrame {
@@ -1611,7 +1665,7 @@ function Invoke-CliWatch {
         return 1
     }
     $option = Get-ShowOption $Request
-    $footer = 'Every {0} s {1} q to quit' -f (Format-Number $option.Interval '0.#'), $Script:Ui.Symbol.Dot
+    $footer = 'Every {0} s {1} press q to quit' -f (Format-Number $option.Interval '0.#'), $Script:Ui.Symbol.Dot
     $cache = @{}
     $session = New-PulseSession
     $control = Set-UiControlC $true
@@ -1723,7 +1777,7 @@ function Read-SystemPulse {
         if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
         $second = Read-PulseSample -Session $session -Classes $classes
     } finally { if ($session) { Remove-CimSession -CimSession $session -ErrorAction SilentlyContinue } }
-    ConvertTo-Pulse -First $first -Second $second -Instant $instant -Top $Top -Sort $Sort -ExcludeProcess $PID
+    ConvertTo-Pulse -First $first -Second $second -Instant $instant -Top $Top -Sort $Sort -SelfProcess $PID -HideSelf
 }
 
 function Invoke-SyspulseCli {
