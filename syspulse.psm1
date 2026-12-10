@@ -19,9 +19,6 @@ function Get-SyspulseConfig {
         Repository      = 'nebu0/syspulse'
         SampleMs        = 500
         BarWidth        = 16
-        DefaultInterval = 2
-        DefaultTop      = 5
-        DefaultSort     = 'cpu'
     }
 }
 
@@ -60,6 +57,97 @@ function Get-InstantClass {
         BatteryCycles = @{ Namespace = 'root/wmi'; Class = 'BatteryCycleCount'; Property = 'CycleCount' }
         BatteryId     = @{ Class = 'Win32_Battery'; Property = 'DeviceID' }
     }
+}
+
+#endregion
+#region Settings
+
+function Get-SettingSpec {
+    # Default and allowed values of each setting. The command-line options share them.
+    [CmdletBinding()]
+    [OutputType([Collections.Specialized.OrderedDictionary])]
+    param()
+    $spec = [ordered]@{
+        DefaultView = @{ Default = 'snapshot'; Allowed = @('snapshot', 'watch'); Noun = 'view'; Range = 'snapshot or watch'; Help = "What 'syspulse' shows: snapshot or watch" }
+        Interval    = @{ Default = 2.0; Minimum = 0.5; Maximum = 3600; Noun = 'interval'; Range = 'seconds between 0.5 and 3600'; Help = 'Seconds between refreshes (0.5 to 3600)' }
+        Top         = @{ Default = 5; Minimum = 0; Maximum = 100; Integer = $true; Noun = 'process count'; Range = '0 to 100'; Help = 'Processes to list (0 to 100, 0 hides them)' }
+        Sort        = @{ Default = 'cpu'; Allowed = @('cpu', 'memory', 'gpu'); Noun = 'sort column'; Range = 'cpu, memory or gpu'; Help = 'Sort processes by cpu, memory or gpu' }
+        AutoUpdate  = @{ Default = 'auto'; Allowed = @('auto', 'notify', 'off'); Noun = 'update mode'; Range = 'auto, notify or off'; Help = 'auto, notify or off (notify only reports new versions)' }
+    }
+    $spec
+}
+
+function ConvertTo-SettingValue {
+    # The typed value, or $null when the setting does not allow it.
+    [CmdletBinding()]
+    [OutputType([string], [int], [double])]
+    param([Parameter(Mandatory)][hashtable] $Spec, [AllowNull()] $Value)
+    if ($Spec.ContainsKey('Allowed')) {
+        $text = ([string] $Value).ToLowerInvariant()
+        if ($Spec.Allowed -contains $text) { return $text }
+        return $null
+    }
+    if ($Value -is [bool] -or $null -eq $Value) { return $null }
+    $text = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $Value)
+    if (-not (Test-CliNumber $text -Minimum $Spec.Minimum -Maximum $Spec.Maximum -Integer:($Spec.ContainsKey('Integer')))) { return $null }
+    $number = [double]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
+    if ($Spec.ContainsKey('Integer')) { return [int] $number }
+    $number
+}
+
+function Get-SettingError {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][hashtable] $Spec, [AllowEmptyString()][string] $Text)
+    "invalid $($Spec.Noun) '$Text' (use $($Spec.Range))"
+}
+
+function Format-SettingValue {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] $Value)
+    if ($Value -is [string]) { return $Value }
+    Format-Number $Value '0.##'
+}
+
+function ConvertFrom-SettingJson {
+    # Saved lists the settings the user chose. A missing or invalid value falls back to its default.
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([AllowEmptyString()][string] $Json)
+    $saved = $null
+    if ($Json) { try { $saved = $Json | ConvertFrom-Json } catch { $saved = $null } }
+    $spec = Get-SettingSpec
+    $setting = @{ Saved = @() }
+    foreach ($name in $spec.Keys) {
+        $value = ConvertTo-SettingValue $spec[$name] (Get-PropertyValue $saved $name)
+        if ($null -eq $value) { $setting[$name] = $spec[$name].Default; continue }
+        $setting[$name] = $value
+        $setting.Saved += $name
+    }
+    $setting
+}
+
+function Read-SyspulseSetting {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    $file = $Script:Config.SettingsFile
+    $json = ''
+    if (Test-Path -LiteralPath $file) { try { $json = [IO.File]::ReadAllText($file) } catch { $json = '' } }
+    ConvertFrom-SettingJson $json
+}
+
+function Save-SyspulseSetting {
+    # Only the settings the user chose are written, so a later version can change the other defaults.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][hashtable] $Setting)
+    $file = $Script:Config.SettingsFile
+    if (-not $PSCmdlet.ShouldProcess($file, 'Save settings')) { return }
+    $values = [ordered]@{}
+    foreach ($name in (Get-SettingSpec).Keys) { if (@($Setting.Saved) -contains $name) { $values[$name] = $Setting[$name] } }
+    $null = New-Item -ItemType Directory -Path (Split-Path $file) -Force
+    [IO.File]::WriteAllText($file, ($values | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
 }
 
 #endregion
@@ -1493,9 +1581,11 @@ function Test-CliRequest {
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)] $Request)
-    if ($Request.Interval -and -not (Test-CliNumber $Request.Interval -Minimum 0.5 -Maximum 3600)) { return "invalid interval '$($Request.Interval)' (use seconds between 0.5 and 3600)" }
-    if ($Request.Top -and -not (Test-CliNumber $Request.Top -Minimum 0 -Maximum 100 -Integer)) { return "invalid process count '$($Request.Top)' (use 0 to 100)" }
-    if ($Request.Sort -and @('cpu', 'memory', 'gpu') -notcontains $Request.Sort) { return "invalid sort column '$($Request.Sort)' (use cpu, memory or gpu)" }
+    $spec = Get-SettingSpec
+    foreach ($name in 'Interval', 'Top', 'Sort') {
+        $text = $Request.$name
+        if ($text -and $null -eq (ConvertTo-SettingValue $spec[$name] $text)) { return Get-SettingError $spec[$name] $text }
+    }
     if ($Request.Watch -and $Request.Json) { return '--watch and --json cannot be used together' }
     if ($Request.Watch -and $Request.Quiet) { return '--watch and --quiet cannot be used together' }
     $accepted = (Get-CliCommand)[$Request.Command]
@@ -1562,7 +1652,7 @@ Examples
   syspulse --watch
   syspulse -s memory -n 10
   syspulse --json | ConvertFrom-Json
-  syspulse config Interval 1
+  syspulse config Top 10
 
 Reading the output
   CPU                       Utilization and current speed. A speed above the
@@ -1591,23 +1681,27 @@ Exit codes
 #region Command handlers
 
 function Get-ShowOption {
-    # Values from the command line, or the defaults. The parser has already checked them.
+    # Values from the command line, or the settings. The parser has already checked them.
     [CmdletBinding()]
     [OutputType([hashtable])]
     param([Parameter(Mandatory)] $Request)
-    @{
-        Top      = if ($Request.Top) { [int] $Request.Top } else { $Script:Config.DefaultTop }
-        Sort     = if ($Request.Sort) { $Request.Sort.ToLowerInvariant() } else { $Script:Config.DefaultSort }
-        Interval = if ($Request.Interval) { [double]::Parse($Request.Interval, [Globalization.CultureInfo]::InvariantCulture) } else { $Script:Config.DefaultInterval }
+    $setting = Read-SyspulseSetting
+    $spec = Get-SettingSpec
+    $option = @{}
+    foreach ($name in 'Interval', 'Top', 'Sort') {
+        $option[$name] = if ($Request.$name) { ConvertTo-SettingValue $spec[$name] $Request.$name } else { $setting[$name] }
     }
+    # Watch as default view gives way to a snapshot where it cannot run: JSON, quiet, or no terminal.
+    $option.Watch = $Request.Watch -or ($setting.DefaultView -eq 'watch' -and -not ($Request.Json -or $Request.Quiet) -and (Test-UiWatchable))
+    $option
 }
 
 function Invoke-CliShow {
     [CmdletBinding()]
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
-    if ($Request.Watch) { return Invoke-CliWatch -Request $Request }
     $option = Get-ShowOption $Request
+    if ($option.Watch) { return Invoke-CliWatch -Request $Request }
     if (-not $Request.Json) { Show-UiProgress 'Sampling...' }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $warmUp = if ($Request.Json) { { param($Pulse) $Pulse | ConvertTo-Json -Depth 6 } }
@@ -1727,6 +1821,61 @@ function Invoke-CliHelp {
     0
 }
 
+function Format-SettingView {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Mandatory)][hashtable] $Setting)
+    $spec = Get-SettingSpec
+    Format-Header 'settings'
+    , @()
+    foreach ($name in $spec.Keys) {
+        # Values the user chose stand out from the defaults.
+        $color = if (@($Setting.Saved) -contains $name) { 'Cyan' } else { '' }
+        , @((New-Segment ('  {0,-14}' -f $name) 'DarkGray'), (New-Segment ('{0,-11}' -f (Format-SettingValue $Setting[$name])) $color), (New-Segment $spec[$name].Help))
+    }
+    , @()
+    , @(New-Segment "Change one with 'syspulse config <name> <value>'." 'DarkGray')
+}
+
+function Resolve-SettingName {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string] $Name)
+    @((Get-SettingSpec).Keys | Where-Object { $_ -eq $Name }) | Select-Object -First 1
+}
+
+function Invoke-CliConfig {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)] $Request)
+    $setting = Read-SyspulseSetting
+    $spec = Get-SettingSpec
+    if ($Request.Arguments.Count -eq 0) {
+        if ($Request.Json) {
+            $values = [ordered]@{}
+            foreach ($key in $spec.Keys) { $values[$key] = $setting[$key] }
+            Write-UiRaw ($values | ConvertTo-Json)
+        } else { Write-UiFrame -Line @(Format-SettingView $setting) }
+        return 0
+    }
+    $name = Resolve-SettingName $Request.Arguments[0]
+    if (-not $name) {
+        Write-UiError ("unknown setting '$($Request.Arguments[0])'" + (Get-CliSuggestion -Word $Request.Arguments[0] -Candidate @($spec.Keys))) -Hint "Run 'syspulse config' to list the settings."
+        return 2
+    }
+    if ($Request.Arguments.Count -eq 1) { Write-UiRaw (Format-SettingValue $setting[$name]); return 0 }
+    $value = ConvertTo-SettingValue $spec[$name] $Request.Arguments[1]
+    if ($null -eq $value) {
+        Write-UiError (Get-SettingError $spec[$name] $Request.Arguments[1]) -Hint "Run 'syspulse config' to list the settings."
+        return 2
+    }
+    $setting[$name] = $value
+    $setting.Saved = @(@($setting.Saved) + $name | Select-Object -Unique)
+    Save-SyspulseSetting -Setting $setting -Confirm:$false
+    Write-UiLine -Text "$($Script:Ui.Symbol.Applied) ", "$name set to $(Format-SettingValue $value)" -Color 'Green', ''
+    0
+}
+
 function Invoke-CliPending {
     [CmdletBinding()]
     [OutputType([int])]
@@ -1754,8 +1903,8 @@ function Get-SystemPulse {
     [OutputType('Syspulse.Pulse')]
     param(
         [ValidateRange(100, 5000)][int] $SampleMilliseconds = $Script:Config.SampleMs,
-        [ValidateRange(0, 100)][int] $Top = $Script:Config.DefaultTop,
-        [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = $Script:Config.DefaultSort
+        [ValidateRange(0, 100)][int] $Top = (Get-SettingSpec).Top.Default,
+        [ValidateSet('cpu', 'memory', 'gpu')][string] $Sort = (Get-SettingSpec).Sort.Default
     )
     Read-SystemPulse -SampleMilliseconds $SampleMilliseconds -Top $Top -Sort $Sort
 }
@@ -1801,7 +1950,7 @@ function Invoke-SyspulseCli {
     }
     $handler = @{
         show = 'Invoke-CliShow'; version = 'Invoke-CliVersion'; help = 'Invoke-CliHelp'
-        config = 'Invoke-CliPending'; update = 'Invoke-CliPending'; install = 'Invoke-CliPending'; uninstall = 'Invoke-CliPending'
+        config = 'Invoke-CliConfig'; update = 'Invoke-CliPending'; install = 'Invoke-CliPending'; uninstall = 'Invoke-CliPending'
     }[$request.Command]
     try { [int] (& $handler -Request $request) }
     catch {
