@@ -2633,7 +2633,8 @@ function Update-Syspulse {
     try {
         $release = Invoke-UpdateStep 'Checking for updates...' { Get-LatestRelease }
         if (-not (Test-NewerRelease $release)) {
-            Write-UiStepLine "Up to date: $($Script:Config.Version) is the latest release" -Outcome Skipped
+            # Finding nothing newer is a successful check.
+            Write-UiStepLine "Up to date: $($Script:Config.Version) is the latest release"
             return 0
         }
         Write-UiStepLine "syspulse $($release.Version) is available"
