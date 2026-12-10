@@ -64,6 +64,8 @@ then run `syspulse\bin\syspulse.cmd install` from a terminal.
 | `syspulse update` | Install the latest release now |
 | `syspulse help` | All options, and how to read each line |
 
+The [user guide](https://nebu0.github.io/syspulse/guide.html) explains each line, the colors and the settings.
+
 In a PowerShell script, `Import-Module $env:LOCALAPPDATA\syspulse\syspulse.psd1` gives `Get-SystemPulse`,
 which returns the same measures as an object.
 
