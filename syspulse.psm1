@@ -16,6 +16,9 @@ function Get-SyspulseConfig {
         BinDir          = Join-Path $AppDir 'bin'
         SettingsFile    = Join-Path $AppDir 'settings.json'
         StateFile       = Join-Path $AppDir 'state.json'
+        LogFile         = Join-Path $AppDir 'update.log'
+        MutexName       = 'Local\syspulse-update'
+        UpdateDays      = 7
         Repository      = 'nebu0/syspulse'
         SampleMs        = 500
         BarWidth        = 16
@@ -1473,7 +1476,7 @@ function Format-PulseView {
     # Each measure this PC does not provide leaves its line out.
     [CmdletBinding()]
     [OutputType([Array])]
-    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer)
+    param([Parameter(Mandatory)] $Pulse, [Parameter(Mandatory)][string] $Footer, [string] $Notice = '')
     $subtitle = @($Pulse.Computer)
     if ($null -ne $Pulse.UptimeSeconds) { $subtitle += 'up ' + (Format-Uptime $Pulse.UptimeSeconds) }
     Format-Header $subtitle
@@ -1497,6 +1500,7 @@ function Format-PulseView {
         Format-ProcessTable $Pulse.Processes -HasGpu ($null -ne $Pulse.Gpu)
     }
     , @()
+    if ($Notice) { , @(New-Segment $Notice 'Cyan') }
     , @(New-Segment $Footer 'DarkGray')
 }
 
@@ -2136,6 +2140,161 @@ function Invoke-PackageInstaller {
     (Start-Process -FilePath $powershell -ArgumentList $arguments -Wait -NoNewWindow -PassThru).ExitCode
 }
 
+function Invoke-WithMutex {
+    # $OnBusy when another process holds the mutex.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][scriptblock] $ScriptBlock, $OnBusy = $null)
+    $mutex = New-Object Threading.Mutex($false, $Name)
+    $owned = $false
+    try {
+        try { $owned = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { return $OnBusy }
+        & $ScriptBlock
+    } finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Test-UpdateDue {
+    # A date in the future (clock changed) counts as due, otherwise checks could stop for good.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()][AllowEmptyString()][string] $LastCheck, [Parameter(Mandatory)][datetime] $Now)
+    $last = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($LastCheck, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref] $last)) { return $true }
+    $days = ($Now.Date - $last).TotalDays
+    $days -lt 0 -or $days -ge $Script:Config.UpdateDays
+}
+
+function Get-NetworkRefusal {
+    # Same rules as Windows for background data: no check offline, roaming or on a metered connection.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()][string] $Connectivity, [AllowNull()] $Cost)
+    if ($Connectivity -ne 'InternetAccess') { return 'no Internet access' }
+    if ($null -eq $Cost) { return '' }
+    if ($Cost.Roaming) { return 'roaming' }
+    if ($Cost.OverDataLimit -or [string] $Cost.NetworkCostType -in 'Fixed', 'Variable') { return 'metered connection' }
+    if ($Cost.BackgroundDataUsageRestricted) { return 'background data restricted' }
+    ''
+}
+
+function Read-NetworkState {
+    # WinRT, available in Windows PowerShell, which runs the background check. $null when offline.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    $information = [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime]
+    $connection = $information::GetInternetConnectionProfile()
+    if ($null -eq $connection) { return $null }
+    [pscustomobject]@{ Connectivity = [string] $connection.GetNetworkConnectivityLevel(); Cost = $connection.GetConnectionCost() }
+}
+
+function Get-NetworkBlockReason {
+    # An unreadable network state does not block the check.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    try { $state = Read-NetworkState } catch { return '' }
+    if ($null -eq $state) { return 'offline' }
+    Get-NetworkRefusal -Connectivity $state.Connectivity -Cost $state.Cost
+}
+function Write-UpdateLog {
+    # The background check has no console: its errors go to this short log.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Message)
+    try {
+        $file = $Script:Config.LogFile
+        $lines = @(if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllLines($file) | Select-Object -Last 49 })
+        $lines += '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $Message
+        $null = New-Item -ItemType Directory -Path (Split-Path $file) -Force
+        [IO.File]::WriteAllLines($file, [string[]] $lines, (New-Object Text.UTF8Encoding $false))
+    } catch { Write-Verbose $_.Exception.Message }
+}
+
+function Invoke-BackgroundUpdate {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Now', Justification = 'Used in the locked block.')]
+    # Runs hidden. The check is saved before GitHub is called, so that an unreachable GitHub is tried
+    # again a week later, not at every launch. A refused network is tried again at the next launch.
+    [CmdletBinding()]
+    param([datetime] $Now = (Get-Date))
+    $null = Invoke-WithMutex -Name $Script:Config.MutexName -ScriptBlock {
+        $mode = (Read-SyspulseSetting).AutoUpdate
+        if ($mode -eq 'off') { return }
+        if (-not (Test-UpdateDue -LastCheck (Get-PropertyValue (Read-PulseState $Script:Config.StateFile) 'LastCheck') -Now $Now)) { return }
+        if (Get-NetworkBlockReason) { return }
+        Save-PulseState $Script:Config.StateFile -Name 'LastCheck' -Value $Now.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        try { Update-InBackground -Mode $mode }
+        catch { Write-UpdateLog "Update check failed: $($_.Exception.Message)" }
+    }
+}
+
+function Update-InBackground {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string] $Mode)
+    $release = Get-LatestRelease
+    if (-not (Test-NewerRelease $release)) { return }
+    $notice = [pscustomobject]@{ Kind = 'available'; Version = [string] $release.Version; Date = $release.Date }
+    if ($Mode -eq 'notify' -or -not $PSCmdlet.ShouldProcess($Script:Config.AppDir, "Update to $($release.Version)")) {
+        Save-PulseState $Script:Config.StateFile -Name 'Notice' -Value $notice
+        return
+    }
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ('syspulse-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $null = New-Item -ItemType Directory -Path $temp -Force
+        $package = Save-UpdatePackage -Release $release -Folder $temp
+        $code = Invoke-PackageInstaller -Entry (Join-Path $package 'syspulse.ps1')
+        if ($code -ne 0) { throw "The installer of version $($release.Version) stopped with exit code $code." }
+        $notice.Kind = 'updated'
+        Save-PulseState $Script:Config.StateFile -Name 'Notice' -Value $notice
+        Write-UpdateLog "Updated to $($release.Version)."
+    } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Start-BackgroundUpdate {
+    # A hidden Windows PowerShell that outlives this one. The command is encoded, so that no path needs quoting.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    if (-not $PSCmdlet.ShouldProcess('GitHub', 'Check for updates in the background')) { return }
+    $manifest = (Join-Path $Script:ModuleRoot 'syspulse.psd1').Replace("'", "''")
+    $command = "Import-Module -Name '$manifest'; & (Get-Module syspulse) { Invoke-BackgroundUpdate }"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Start-Process -FilePath $powershell -ArgumentList "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encoded" -WindowStyle Hidden
+}
+
+function Invoke-UpdateCheck {
+    # Once a week, after the output. Only the installed copy checks: a copy run from elsewhere
+    # (an extracted ZIP, the repository) must not install itself.
+    [CmdletBinding()]
+    param([datetime] $Now = (Get-Date))
+    try {
+        if (-not (Test-SamePath ([IO.Path]::GetFullPath($Script:ModuleRoot)) ([IO.Path]::GetFullPath($Script:Config.AppDir)))) { return }
+        if ((Read-SyspulseSetting).AutoUpdate -eq 'off') { return }
+        if (-not (Test-UpdateDue -LastCheck (Get-PropertyValue (Read-PulseState $Script:Config.StateFile) 'LastCheck') -Now $Now)) { return }
+        Start-BackgroundUpdate -Confirm:$false
+    } catch { Write-UpdateLog "Background check not started: $($_.Exception.Message)" }
+}
+
+function Get-UpdateNotice {
+    # Shown once. 'updated' waits for the new version to run; a notice about an older version is dropped.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    $notice = Get-PropertyValue (Read-PulseState $Script:Config.StateFile) 'Notice'
+    $version = [string] (Get-PropertyValue $notice 'Version') -as [version]
+    if (-not $version) { return '' }
+    $current = [version] $Script:Config.Version
+    $kind = Get-PropertyValue $notice 'Kind'
+    if ($kind -eq 'updated' -and $version -gt $current) { return '' }
+    Save-PulseState $Script:Config.StateFile -Name 'Notice' -Value $null
+    if ($kind -eq 'updated' -and $version -eq $current) { return "syspulse was updated to $version. What's new: $(Get-ChangelogUri -Version $version -Date (Get-PropertyValue $notice 'Date'))" }
+    if ($kind -eq 'available' -and $version -gt $current) { return "syspulse $version is available. Run 'syspulse update'." }
+    ''
+}
+
 function Get-ChangelogUri {
     # Keep a Changelog headings '## [1.1.0] - 2026-12-20' get the GitHub anchor '#110---2026-12-20'.
     [CmdletBinding()]
@@ -2182,7 +2341,8 @@ function Invoke-CliShow {
         return 1
     }
     if ($Request.Json) { Write-UiRaw ($pulse | ConvertTo-Json -Depth 6); return 0 }
-    Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Footer "Sampled in $(Format-Duration $watch.Elapsed)")
+    $notice = if ($Script:Ui.Interactive) { Get-UpdateNotice } else { '' }
+    Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Footer "Sampled in $(Format-Duration $watch.Elapsed)" -Notice $notice)
     0
 }
 
@@ -2475,14 +2635,16 @@ function Invoke-SyspulseCli {
         show = 'Invoke-CliShow'; version = 'Invoke-CliVersion'; help = 'Invoke-CliHelp'
         config = 'Invoke-CliConfig'; update = 'Invoke-CliUpdate'; install = 'Invoke-CliInstall'; uninstall = 'Invoke-CliUninstall'
     }[$request.Command]
-    try { [int] (& $handler -Request $request) }
+    try { $code = [int] (& $handler -Request $request) }
     catch {
         Hide-UiProgress
         # Like the footer of a finished command, an error after output sits below a blank line.
         if ($Script:Ui.Started) { Write-UiLine }
         Write-UiError $_.Exception.Message
-        1
+        $code = 1
     }
+    if ($request.Command -eq 'show' -and $code -eq 0) { Invoke-UpdateCheck }
+    $code
 }
 
 #endregion
