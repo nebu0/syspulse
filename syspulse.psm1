@@ -19,6 +19,14 @@ function Get-SyspulseConfig {
         Repository      = 'nebu0/syspulse'
         SampleMs        = 500
         BarWidth        = 16
+        AssetName       = 'syspulse.zip'
+        # '.example.com' allows any subdomain; 'example.com' that host only.
+        UpdateHosts     = @('api.github.com', 'github.com', '.githubusercontent.com')
+        MaxApiBytes     = 1MB
+        MaxPackageBytes = 2MB
+        MaxExpandBytes  = 8MB
+        MaxRedirects    = 5
+        TimeoutSec      = 20
     }
 }
 
@@ -1686,7 +1694,7 @@ function Get-PackageItem {
     [CmdletBinding()]
     [OutputType([string], [Array])]
     param()
-    'syspulse.psd1', 'syspulse.psm1', 'syspulse.ps1', 'bin', 'README.md', 'CHANGELOG.md', 'LICENSE'
+    'syspulse.psd1', 'syspulse.psm1', 'syspulse.ps1', 'bin', 'guide.html', 'README.md', 'CHANGELOG.md', 'LICENSE'
 }
 
 function New-InstallStep {
@@ -1875,20 +1883,267 @@ function Uninstall-Syspulse {
     }
 }
 
+function Format-StepLine {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Mandatory)] $Step)
+    $color = if ($Step.Outcome -eq 'Applied') { 'Green' } else { 'DarkGray' }
+    , @((New-Segment '  '), (New-Segment $Script:Ui.Symbol[$Step.Outcome] $color), (New-Segment " $($Step.Message)"))
+}
+
 function Format-StepView {
     [CmdletBinding()]
     [OutputType([Array])]
     param([Parameter(Mandatory)][string] $Title, [AllowEmptyCollection()][object[]] $Step = @(), [string] $Footer = '')
     Format-Header $Title
     , @()
-    foreach ($item in $Step) {
-        $color = if ($item.Outcome -eq 'Applied') { 'Green' } else { 'DarkGray' }
-        , @((New-Segment '  '), (New-Segment $Script:Ui.Symbol[$item.Outcome] $color), (New-Segment " $($item.Message)"))
-    }
+    foreach ($item in $Step) { Format-StepLine $item }
     if ($Footer) {
         , @()
         , @(New-Segment $Footer 'Cyan')
     }
+}
+
+#endregion
+#region Update
+
+function Get-SecureProtocol {
+    # Windows PowerShell may still default to TLS 1.0, which GitHub refuses. TLS 1.2 is added to what is set,
+    # never in place of it; SystemDefault lets Windows choose. $null: nothing to change.
+    [CmdletBinding()]
+    [OutputType([Net.SecurityProtocolType])]
+    param([Parameter(Mandatory)][Net.SecurityProtocolType] $Current, [Parameter(Mandatory)][int] $Major)
+    $tls12 = [Net.SecurityProtocolType]::Tls12
+    if ($Major -ge 6 -or [int] $Current -eq 0 -or ($Current -band $tls12) -eq $tls12) { return $null }
+    $Current -bor $tls12
+}
+
+function Set-SecureTransport {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Process-local setting.')]
+    [CmdletBinding()]
+    param()
+    $protocol = Get-SecureProtocol -Current ([Net.ServicePointManager]::SecurityProtocol) -Major $PSVersionTable.PSVersion.Major
+    if ($null -ne $protocol) { [Net.ServicePointManager]::SecurityProtocol = $protocol }
+}
+
+function Test-AllowedUri {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowEmptyString()][string] $Uri, [string[]] $AllowedHost = $Script:Config.UpdateHosts)
+    $parsed = $null
+    if (-not [uri]::TryCreate($Uri, [UriKind]::Absolute, [ref] $parsed)) { return $false }
+    if ($parsed.Scheme -ne 'https') { return $false }
+    $name = $parsed.Host
+    @($AllowedHost | Where-Object { $name -eq $_ -or ($_.StartsWith('.') -and $name.EndsWith($_, [StringComparison]::OrdinalIgnoreCase)) }).Count -gt 0
+}
+
+function Resolve-RedirectTarget {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][int] $StatusCode, [AllowEmptyString()][string] $Location, [Parameter(Mandatory)][string] $BaseUri)
+    if ($StatusCode -notin 301, 302, 303, 307, 308) { return $null }
+    if (-not $Location) { throw "Redirect ($StatusCode) without a Location header." }
+    (New-Object Uri ([uri] $BaseUri), $Location).AbsoluteUri
+}
+
+function Read-CappedStream {
+    # GitHub may not send Content-Length, so the limit applies while reading.
+    [CmdletBinding()]
+    [OutputType([byte[]], [Array])]
+    param([Parameter(Mandatory)][IO.Stream] $Stream, [Parameter(Mandatory)][long] $MaxBytes)
+    $buffer = New-Object byte[] 81920
+    $memory = New-Object IO.MemoryStream
+    try {
+        while (($read = $Stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            if ($memory.Length + $read -gt $MaxBytes) { throw "Response larger than $MaxBytes bytes: download stopped." }
+            $memory.Write($buffer, 0, $read)
+        }
+        , $memory.ToArray()
+    } finally { $memory.Dispose() }
+}
+
+function New-HttpRequest {
+    # Certificate validation is left to Windows. GitHub requires a User-Agent.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Builds an object.')]
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Uri, [Parameter(Mandatory)][int] $TimeoutSec, [string] $Accept = '*/*')
+    $request = [Net.HttpWebRequest]::Create($Uri)
+    $request.Method            = 'GET'
+    $request.AllowAutoRedirect = $false
+    $request.UserAgent         = "syspulse/$($Script:Config.Version)"
+    $request.Accept            = $Accept
+    $request.Timeout           = $TimeoutSec * 1000
+    $request.ReadWriteTimeout  = $TimeoutSec * 1000
+    $request
+}
+
+function Get-HttpResponse {
+    # PowerShell wraps .NET errors; the WebException inside carries the HTTP status and a readable message.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Uri, [Parameter(Mandatory)][int] $TimeoutSec, [string] $Accept = '*/*')
+    try { (New-HttpRequest -Uri $Uri -TimeoutSec $TimeoutSec -Accept $Accept).GetResponse() }
+    catch [Management.Automation.MethodInvocationException] { throw $_.Exception.InnerException }
+}
+
+function Get-HttpStatusCode {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([AllowNull()] $Exception)
+    $response = Get-PropertyValue $Exception 'Response'
+    if ($response) { return [int] $response.StatusCode }
+    0
+}
+
+function Invoke-HttpGet {
+    # Redirects are followed by hand, so that every hop goes through Test-AllowedUri.
+    # Returns an object, so that the pipeline does not unroll the bytes.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string] $Uri, [Parameter(Mandatory)][long] $MaxBytes, [Parameter(Mandatory)][int] $TimeoutSec, [string] $Accept = '*/*')
+    $current = $Uri
+    for ($hop = 0; $hop -le $Script:Config.MaxRedirects; $hop++) {
+        if (-not (Test-AllowedUri $current)) { throw "Blocked address (HTTPS on GitHub required): $current" }
+        $response = Get-HttpResponse -Uri $current -TimeoutSec $TimeoutSec -Accept $Accept
+        try {
+            $target = Resolve-RedirectTarget -StatusCode ([int] $response.StatusCode) -Location $response.Headers['Location'] -BaseUri $current
+            if (-not $target) {
+                $stream = $response.GetResponseStream()
+                try { return [pscustomobject]@{ Uri = $current; Bytes = (Read-CappedStream -Stream $stream -MaxBytes $MaxBytes) } }
+                finally { $stream.Dispose() }
+            }
+        } finally { $response.Close() }
+        $current = $target
+    }
+    throw "Too many redirects (more than $($Script:Config.MaxRedirects)) for $Uri."
+}
+
+function ConvertFrom-ReleaseJson {
+    # /releases/latest skips drafts and pre-releases already; they are checked again here.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string] $Json)
+    $release = $Json | ConvertFrom-Json
+    if ((Get-PropertyValue $release 'draft') -or (Get-PropertyValue $release 'prerelease')) { throw 'The latest release is a draft or a pre-release.' }
+    $tag = [string] (Get-PropertyValue $release 'tag_name')
+    if ($tag -notmatch '^v?(\d+\.\d+\.\d+)$') { throw "Unexpected release tag '$tag'." }
+    $version = [version] $Matches[1]
+    $name = $Script:Config.AssetName
+    $asset = @(Get-PropertyValue $release 'assets') | Where-Object { (Get-PropertyValue $_ 'name') -eq $name } | Select-Object -First 1
+    if (-not $asset) { throw "The release has no $name." }
+    if ([long] (Get-PropertyValue $asset 'size') -gt $Script:Config.MaxPackageBytes) { throw "The $name of the release is larger than $($Script:Config.MaxPackageBytes) bytes." }
+    if ([string] (Get-PropertyValue $asset 'digest') -notmatch '^sha256:([0-9a-f]{64})$') { throw "The release gives no SHA-256 digest for $name." }
+    # PowerShell 7 turns the ISO 8601 text into a DateTime, Windows PowerShell keeps the text.
+    $published = Get-PropertyValue $release 'published_at'
+    if ($published -is [datetime]) { $published = $published.ToUniversalTime().ToString('yyyy-MM-dd') }
+    [pscustomobject]@{
+        Version = $version
+        Url     = [string] (Get-PropertyValue $asset 'browser_download_url')
+        Size    = [long] (Get-PropertyValue $asset 'size')
+        Sha256  = $Matches[1]
+        Date    = if ([string] $published -match '^(\d{4}-\d{2}-\d{2})') { $Matches[1] } else { '' }
+    }
+}
+
+function Get-LatestRelease {
+    # One call to the GitHub API: version, package address and SHA-256 digest.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    Set-SecureTransport
+    $uri = "https://api.github.com/repos/$($Script:Config.Repository)/releases/latest"
+    try { $body = Invoke-HttpGet -Uri $uri -MaxBytes $Script:Config.MaxApiBytes -TimeoutSec $Script:Config.TimeoutSec -Accept 'application/vnd.github+json' }
+    catch {
+        if ((Get-HttpStatusCode $_.Exception) -eq 404) { throw "No release published on github.com/$($Script:Config.Repository) yet." }
+        throw
+    }
+    ConvertFrom-ReleaseJson ([Text.Encoding]::UTF8.GetString($body.Bytes))
+}
+
+function Test-NewerRelease {
+    # Strictly newer: never back to an older version, never the same one again.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] $Release)
+    $Release.Version -gt [version] $Script:Config.Version
+}
+
+function Test-PackageHash {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string] $Sha256)
+    # .NET rather than Get-FileHash: a script cmdlet of Windows PowerShell that fails to load when
+    # PSModulePath comes from PowerShell 7.
+    $stream = [IO.File]::OpenRead($Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $actual = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose(); $stream.Dispose() }
+    if ($actual -ne $Sha256) { throw 'The download does not match its SHA-256 digest: nothing was changed.' }
+}
+
+function Get-SafeEntryPath {
+    # Microsoft Learn (ZipArchiveEntry): the full path must stay inside the destination folder.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string] $Root, [Parameter(Mandatory)][AllowEmptyString()][string] $Name)
+    $unsafe = -not $Name -or $Name.StartsWith('/') -or $Name.StartsWith('\') -or $Name.Contains(':') -or $Name -match '(^|[\\/])\.\.([\\/]|$)'
+    $full = if ($unsafe) { '' } else { [IO.Path]::GetFullPath([IO.Path]::Combine($Root, $Name.Replace('/', '\'))) }
+    if (-not $full.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe path in the package: $Name" }
+    $full
+}
+
+function Expand-SafeArchive {
+    # Every entry is checked before anything is written.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string] $Destination, [Parameter(Mandatory)][long] $MaxBytes)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $root = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $total = ($archive.Entries | Measure-Object -Property Length -Sum).Sum
+        if ($total -gt $MaxBytes) { throw "The package would be larger than $MaxBytes bytes once extracted." }
+        $targets = foreach ($entry in $archive.Entries) { , @($entry, (Get-SafeEntryPath -Root $root -Name $entry.FullName)) }
+        foreach ($pair in $targets) {
+            $entry, $target = $pair
+            if ($entry.FullName.EndsWith('/')) { $null = New-Item -ItemType Directory -Path $target -Force; continue }
+            $null = New-Item -ItemType Directory -Path (Split-Path $target) -Force
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+        }
+    } finally { $archive.Dispose() }
+}
+
+function Save-UpdatePackage {
+    # Download, SHA-256, safe extraction and manifest version: the returned folder is safe to install.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] $Release, [Parameter(Mandatory)][string] $Folder)
+    $download = Invoke-HttpGet -Uri $Release.Url -MaxBytes $Script:Config.MaxPackageBytes -TimeoutSec $Script:Config.TimeoutSec
+    $zip = Join-Path $Folder $Script:Config.AssetName
+    [IO.File]::WriteAllBytes($zip, $download.Bytes)
+    Test-PackageHash -Path $zip -Sha256 $Release.Sha256
+    $extracted = Join-Path $Folder 'package'
+    Expand-SafeArchive -Path $zip -Destination $extracted -MaxBytes $Script:Config.MaxExpandBytes
+    $package = Join-Path $extracted 'syspulse'
+    $found = Get-ManifestVersion (Join-Path $package 'syspulse.psd1')
+    if ([version] $found -ne $Release.Version) { throw "The package is version $found, not $($Release.Version): nothing was changed." }
+    $package
+}
+
+function Invoke-PackageInstaller {
+    # The new version installs itself, so that a release decides how it is installed.
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)][string] $Entry)
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Entry`" install --quiet"
+    (Start-Process -FilePath $powershell -ArgumentList $arguments -Wait -NoNewWindow -PassThru).ExitCode
+}
+
+function Get-ChangelogUri {
+    # Keep a Changelog headings '## [1.1.0] - 2026-12-20' get the GitHub anchor '#110---2026-12-20'.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string] $Version, [AllowEmptyString()][string] $Date)
+    $repository = "https://github.com/$($Script:Config.Repository)"
+    if (-not $Date) { return "$repository/releases/tag/v$Version" }
+    '{0}/blob/main/CHANGELOG.md#{1}---{2}' -f $repository, ($Version -replace '\.', ''), $Date
 }
 
 #endregion
@@ -2109,12 +2364,47 @@ function Invoke-CliUninstall {
     0
 }
 
-function Invoke-CliPending {
+function Write-UiStepLine {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Message, [ValidateSet('Applied', 'Skipped')][string] $Outcome = 'Applied')
+    Write-UiFrame -Line @(Format-StepLine (New-InstallStep $Message -Outcome $Outcome))
+}
+
+function Invoke-UpdateStep {
+    # The waiting message stays until the step ends, then its result line replaces it.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Waiting, [Parameter(Mandatory)][scriptblock] $Action)
+    Show-UiProgress $Waiting
+    try { & $Action } finally { Hide-UiProgress }
+}
+
+function Invoke-CliUpdate {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Request', Justification = 'Common handler signature.')]
     [CmdletBinding()]
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
-    Write-UiError "'$($Request.Command)' is not available yet"
-    1
+    Write-UiFrame -Line @((Format-Header 'update'), @())
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ('syspulse-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $release = Invoke-UpdateStep 'Checking for updates...' { Get-LatestRelease }
+        if (-not (Test-NewerRelease $release)) {
+            Write-UiStepLine "Up to date: $($Script:Config.Version) is the latest release" -Outcome Skipped
+            return 0
+        }
+        Write-UiStepLine "syspulse $($release.Version) is available"
+        $null = New-Item -ItemType Directory -Path $temp -Force
+        $package = Invoke-UpdateStep "Downloading syspulse $($release.Version)..." { Save-UpdatePackage -Release $release -Folder $temp }
+        Write-UiStepLine "Downloaded and verified $($Script:Config.AssetName) (SHA-256)"
+        $code = Invoke-UpdateStep 'Installing...' { Invoke-PackageInstaller -Entry (Join-Path $package 'syspulse.ps1') }
+        if ($code -ne 0) { throw "The installer of version $($release.Version) stopped with exit code $code." }
+        Write-UiStepLine "Installed $($release.Version)"
+        Write-UiFrame -Line @(@(), @(New-Segment "What's new: $(Get-ChangelogUri -Version $release.Version -Date $release.Date)" 'Cyan'))
+        0
+    } catch {
+        Write-UiLine
+        Write-UiError $_.Exception.Message -Hint "Try again later, or download the latest release from https://github.com/$($Script:Config.Repository)/releases/latest."
+        1
+    } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 #endregion
@@ -2183,7 +2473,7 @@ function Invoke-SyspulseCli {
     }
     $handler = @{
         show = 'Invoke-CliShow'; version = 'Invoke-CliVersion'; help = 'Invoke-CliHelp'
-        config = 'Invoke-CliConfig'; update = 'Invoke-CliPending'; install = 'Invoke-CliInstall'; uninstall = 'Invoke-CliUninstall'
+        config = 'Invoke-CliConfig'; update = 'Invoke-CliUpdate'; install = 'Invoke-CliInstall'; uninstall = 'Invoke-CliUninstall'
     }[$request.Command]
     try { [int] (& $handler -Request $request) }
     catch {
