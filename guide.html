@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>syspulse guide</title>
+<style>
+/* Colors, type and radii: GitHub Primer, @primer/primitives 11.10.1 (functional tokens),
+   https://github.com/primer/primitives. Light and dark follow the system setting. */
+:root {
+  --fgColor-default: #1f2328;
+  --fgColor-muted: #59636e;
+  --fgColor-accent: #0969da;
+  --fgColor-success: #1a7f37;
+  --fgColor-attention: #9a6700;
+  --fgColor-severe: #bc4c00;
+  --fgColor-danger: #d1242f;
+  --bgColor-default: #ffffff;
+  --bgColor-muted: #f6f8fa;
+  --bgColor-neutral-muted: #818b981f;
+  --borderColor-default: #d1d9e0;
+  --borderColor-muted: #d1d9e0b3;
+  --focus-outline-color: #0969da;
+  --fontStack-system: "Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Backtick Fix", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --fontStack-monospace: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace;
+  --text-body-size-medium: 0.875rem;
+  --text-body-size-large: 1rem;
+  --text-body-lineHeight-large: 1.5;
+  --text-title-size-large: 2rem;
+  --text-title-size-medium: 1.25rem;
+  --text-title-weight-large: 600;
+  --text-codeBlock-size: 0.8125rem;
+  --borderRadius-medium: 0.375rem;
+  --borderWidth-thin: 0.0625rem;
+  --focus-outline-width: 0.125rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fgColor-default: #f0f6fc;
+    --fgColor-muted: #9198a1;
+    --fgColor-accent: #4493f8;
+    --fgColor-success: #3fb950;
+    --fgColor-attention: #d29922;
+    --fgColor-severe: #db6d28;
+    --fgColor-danger: #f85149;
+    --bgColor-default: #0d1117;
+    --bgColor-muted: #151b23;
+    --bgColor-neutral-muted: #656c7633;
+    --borderColor-default: #3d444d;
+    --borderColor-muted: #3d444db3;
+    --focus-outline-color: #1f6feb;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: var(--text-body-size-large)/var(--text-body-lineHeight-large) var(--fontStack-system);
+}
+main { max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
+h1 { font-size: var(--text-title-size-large); font-weight: var(--text-title-weight-large); margin: 0 0 0.5rem; }
+h2 {
+  font-size: var(--text-title-size-medium); font-weight: var(--text-title-weight-large);
+  margin: 2.5rem 0 1rem; padding-bottom: 0.3em; border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+h3 { font-size: var(--text-body-size-large); font-weight: var(--text-title-weight-large); margin: 1.5rem 0 0.5rem; }
+p, ul, table, pre { margin: 0 0 1rem; }
+a { color: var(--fgColor-accent); }
+a:focus-visible, button:focus-visible { outline: var(--focus-outline-width) solid var(--focus-outline-color); outline-offset: 0.125rem; }
+.lead { color: var(--fgColor-muted); font-size: var(--text-title-size-medium); margin-bottom: 1.5rem; }
+code, pre { font-family: var(--fontStack-monospace); font-size: var(--text-codeBlock-size); }
+:not(pre) > code { background: var(--bgColor-neutral-muted); border-radius: var(--borderRadius-medium); padding: 0.2em 0.4em; }
+pre {
+  position: relative; overflow-x: auto; padding: 1rem; line-height: 1.45;
+  background: var(--bgColor-muted); border-radius: var(--borderRadius-medium);
+}
+pre.output { border: var(--borderWidth-thin) solid var(--borderColor-default); }
+pre button {
+  position: absolute; top: 0.5rem; right: 0.5rem; padding: 0.2rem 0.6rem; cursor: pointer;
+  font: var(--text-body-size-medium) var(--fontStack-system); color: var(--fgColor-default);
+  background: var(--bgColor-default); border: var(--borderWidth-thin) solid var(--borderColor-default); border-radius: var(--borderRadius-medium);
+}
+table { border-collapse: collapse; width: 100%; font-size: var(--text-body-size-medium); }
+th, td { text-align: left; vertical-align: top; padding: 0.4rem 0.75rem; border: var(--borderWidth-thin) solid var(--borderColor-default); }
+th { background: var(--bgColor-muted); font-weight: var(--text-title-weight-large); }
+.yellow { color: var(--fgColor-attention); font-weight: var(--text-title-weight-large); }
+.orange { color: var(--fgColor-severe); font-weight: var(--text-title-weight-large); }
+.red { color: var(--fgColor-danger); font-weight: var(--text-title-weight-large); }
+.green { color: var(--fgColor-success); font-weight: var(--text-title-weight-large); }
+.muted { color: var(--fgColor-muted); }
+footer { margin-top: 3rem; color: var(--fgColor-muted); font-size: var(--text-body-size-medium); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>syspulse</h1>
+<p class="lead">What your PC is doing, in one command: load, heat, power, memory, disk, network, battery and the processes behind them.</p>
+
+<pre class="output"><code>syspulse 1.0.0 · LAPTOP · up 11 h 1 min
+
+  Nothing unusual
+
+  CPU      ████░░░░░░░░░░░░  27%   3.84 GHz boost (base speed 1.90 GHz)
+  Memory   ███████░░░░░░░░░  45%   7.0/15.7 GB
+  Disk     ░░░░░░░░░░░░░░░░   2% active time   C: 123 GB free of 237 GB
+  Network  send 6.9 Kbps · receive 35.0 Kbps
+  GPU      █░░░░░░░░░░░░░░░   4%   436 MB shared GPU memory
+
+  Power    CPU 20.6 W (cores 18.8 W, built-in graphics 0.2 W)   RAM 1.2 W
+  Thermal  72 °C   no throttling
+  Battery  80%   plugged in · 22 cycles · health 100%
+
+  Top processes        CPU    Memory     GPU
+    MsMpEng           2.0%    159 MB      0%
+    svchost           1.3%    159 MB      0%
+    System            1.3%   12.0 KB      0%
+    WmiPrvSE          1.0%   49.0 MB      0%
+
+Sampled in 1.1 s</code></pre>
+
+<h2 id="install">Install</h2>
+<p>Windows 10 or 11, with Windows PowerShell 5.1 or PowerShell 7. No administrator rights. Open PowerShell and paste:</p>
+<pre><code>irm https://github.com/nebu0/syspulse/releases/latest/download/install.ps1 | iex</code></pre>
+<p>Then open a new terminal and type <code>syspulse</code>. The script downloads <code>syspulse.zip</code> from the latest release, checks it against the SHA-256 that GitHub publishes for it, copies it to <code>%LOCALAPPDATA%\syspulse</code> and adds the command to your user <code>PATH</code>.</p>
+<p>Without the script: download <code>syspulse.zip</code> from the <a href="https://github.com/nebu0/syspulse/releases/latest">latest release</a>, extract it and run <code>syspulse\bin\syspulse.cmd install</code> from a terminal.</p>
+
+<h2 id="reading">Reading the output</h2>
+<p>syspulse reads the system twice, half a second apart, and shows the difference. A line is left out when the PC does not provide its data: no battery on a desktop, no power reading on processors without energy counters.</p>
+
+<h3>The summary line</h3>
+<p>The line under the title names the most pressing thing, in this order:</p>
+<table>
+<tr><th>Summary</th><th>When</th></tr>
+<tr><td><span class="red">Thermal throttling</span></td><td>Windows reports that a thermal zone is slowing the processor down to cool it.</td></tr>
+<tr><td><span class="yellow">CPU performance limited</span></td><td>The processor runs below its full performance, for example on battery or in a power-saving mode. The cause is given only when Windows makes it certain: <code>(on battery)</code>.</td></tr>
+<tr><td><span class="yellow">High CPU usage</span></td><td>CPU at 70% or more (red from 90%), with the process using the most CPU.</td></tr>
+<tr><td><span class="red">Low memory</span></td><td>90% of memory in use or more. Windows then starts to move memory to disk.</td></tr>
+<tr><td><span class="red">Low disk space on C:</span></td><td>Less than 10% free on the system drive.</td></tr>
+<tr><td><span class="yellow">Low battery</span></td><td>On battery at 20% or less, where battery saver starts. Red at the low battery level set in Windows.</td></tr>
+<tr><td><span class="muted">Nothing unusual</span></td><td>None of the above.</td></tr>
+</table>
+
+<h3>Each line</h3>
+<table>
+<tr><th>Line</th><th>What it shows</th></tr>
+<tr><td>CPU</td><td>Utilization, the same value as Task Manager, and the current speed. A speed above the base speed means the processor is boosting (Intel Turbo Boost, AMD Precision Boost). Under a long heavy load the speed drops back towards the base speed: that is the power limit of the processor, not a fault.</td></tr>
+<tr><td>Memory</td><td>Memory in use, as in Task Manager.</td></tr>
+<tr><td>Disk</td><td>Active time of the busiest disk, and the free space on the system drive, as File Explorer shows it.</td></tr>
+<tr><td>Network</td><td>Data sent and received per second, all network adapters together, in bits per second like Task Manager.</td></tr>
+<tr><td>GPU</td><td>Utilization of the busiest GPU engine, as in Task Manager, and the GPU memory in use: dedicated memory on a graphics card, shared memory for built-in graphics.</td></tr>
+<tr><td>Power</td><td>Power drawn by the processor, measured by its own energy counters. All of it ends up as heat, so this is the line to watch when the PC gets hot. Cores and built-in graphics are parts of it; memory (RAM) is measured apart. A separate graphics card is not included.</td></tr>
+<tr><td>Thermal</td><td>The hottest of the ACPI thermal zones of the PC, which is not always the processor core, and whether the processor is slowed down to cool it.</td></tr>
+<tr><td>Battery</td><td>Charge, charge cycles, and health: the capacity of a full charge compared with the capacity when new.</td></tr>
+<tr><td>Top processes</td><td>The processes using the most CPU (or memory, or GPU, with <code>--sort</code>). CPU is a share of the whole processor, as in Task Manager: 12.5% on an 8-thread processor is one thread fully busy.</td></tr>
+</table>
+
+<h3>Colors</h3>
+<p>Colors only add to the numbers and words, which say the same thing without them.</p>
+<table>
+<tr><th>Measure</th><th><span class="yellow">Yellow</span></th><th><span class="orange">Dark yellow</span></th><th><span class="red">Red</span></th></tr>
+<tr><td>CPU, GPU, disk activity, process columns</td><td>50 to 69%</td><td>70 to 89%</td><td>90% or more</td></tr>
+<tr><td>Memory in use</td><td>75 to 89%</td><td></td><td>90% or more</td></tr>
+<tr><td>Free space on the system drive</td><td>10 to 29%</td><td></td><td>less than 10%</td></tr>
+<tr><td>Battery charge, on battery</td><td>20% or less</td><td></td><td>at the Windows low battery level</td></tr>
+<tr><td>Battery health</td><td>50 to 79%</td><td></td><td>less than 50%</td></tr>
+<tr><td>Thermal</td><td>performance limited</td><td></td><td>thermal throttling</td></tr>
+</table>
+<p>The free space and battery health steps are the project's own choice: Windows sets none. Temperature has no color of its own, because thermal zones differ from one PC to another; the throttling state, set by the PC's firmware, says when heat is a problem. <span class="green">Green</span> marks a battery that is charging.</p>
+
+<h2 id="usage">Usage</h2>
+<table>
+<tr><th>Command or option</th><th>Effect</th></tr>
+<tr><td><code>syspulse</code></td><td>Snapshot</td></tr>
+<tr><td><code>-w</code>, <code>--watch</code></td><td>Refresh until you press <code>q</code>, <code>Esc</code> or <code>Ctrl+C</code></td></tr>
+<tr><td><code>-i</code>, <code>--interval &lt;s&gt;</code></td><td>Seconds between refreshes (default 2)</td></tr>
+<tr><td><code>-n</code>, <code>--top &lt;n&gt;</code></td><td>Processes to list (default 5, 0 hides them)</td></tr>
+<tr><td><code>-s</code>, <code>--sort &lt;column&gt;</code></td><td>Sort processes by <code>cpu</code> (default), <code>memory</code> or <code>gpu</code></td></tr>
+<tr><td><code>--json</code></td><td>Snapshot as JSON</td></tr>
+<tr><td><code>--no-color</code></td><td>No colors. The <code>NO_COLOR</code> environment variable works too.</td></tr>
+<tr><td><code>-q</code>, <code>--quiet</code></td><td>Print errors only</td></tr>
+<tr><td><code>syspulse config</code></td><td>Show the settings, or change one</td></tr>
+<tr><td><code>syspulse update</code></td><td>Install the latest release now</td></tr>
+<tr><td><code>syspulse uninstall</code></td><td>Remove the command (<code>--purge</code> also deletes the settings)</td></tr>
+<tr><td><code>syspulse version</code></td><td>Version of syspulse, Windows and PowerShell</td></tr>
+<tr><td><code>syspulse help</code></td><td>Help, with a short version of this page</td></tr>
+</table>
+<p>Exit codes: 0 success, 1 failure, 2 usage error.</p>
+
+<h3>Settings</h3>
+<p><code>syspulse config</code> lists them; <code>syspulse config &lt;name&gt; &lt;value&gt;</code> changes one. Options on the command line win over settings.</p>
+<pre><code>syspulse config DefaultView watch</code></pre>
+<table>
+<tr><th>Setting</th><th>Default</th><th>Values</th></tr>
+<tr><td><code>DefaultView</code></td><td><code>snapshot</code></td><td><code>snapshot</code> or <code>watch</code>. With <code>watch</code>, a snapshot is still printed for <code>--json</code>, <code>--quiet</code> or when the output is not a terminal.</td></tr>
+<tr><td><code>Interval</code></td><td><code>2</code></td><td>Seconds between refreshes, 0.5 to 3600</td></tr>
+<tr><td><code>Top</code></td><td><code>5</code></td><td>Processes to list, 0 to 100</td></tr>
+<tr><td><code>Sort</code></td><td><code>cpu</code></td><td><code>cpu</code>, <code>memory</code> or <code>gpu</code></td></tr>
+<tr><td><code>AutoUpdate</code></td><td><code>auto</code></td><td><code>auto</code>, <code>notify</code> or <code>off</code> (see below)</td></tr>
+</table>
+<p>Settings are saved in <code>%LOCALAPPDATA%\syspulse\settings.json</code>.</p>
+
+<h3>Scripts</h3>
+<pre><code>syspulse --json | ConvertFrom-Json</code></pre>
+<p>In PowerShell, the module gives the same measures as an object:</p>
+<pre><code>Import-Module $env:LOCALAPPDATA\syspulse\syspulse.psd1
+(Get-SystemPulse).Thermal</code></pre>
+<p>A measure the PC does not provide is <code>null</code>.</p>
+
+<h2 id="updates">Updates</h2>
+<p>Once a week, after a snapshot, syspulse starts a hidden check in the background and gives you the prompt back at once. The check asks GitHub for the latest release, downloads it, verifies its SHA-256 and the contents of the archive, then installs it. The next snapshot says what changed, once. It skips the check when you are offline, roaming or on a metered connection.</p>
+<ul>
+<li><code>notify</code>: only tell you that a new version is available.</li>
+<li><code>off</code>: never check. <code>syspulse update</code> still works.</li>
+</ul>
+<p>Errors of the background check are written to <code>%LOCALAPPDATA%\syspulse\update.log</code>.</p>
+
+<h2 id="privacy">What it changes and what it sends</h2>
+<p>syspulse reads Windows performance counters and power settings; it needs no administrator rights and installs no driver. It writes only to <code>%LOCALAPPDATA%\syspulse</code> and adds one entry to your user <code>PATH</code>. The only network traffic is the update check to github.com, which sends nothing about your PC.</p>
+
+<h2 id="uninstall">Uninstall</h2>
+<pre><code>syspulse uninstall</code></pre>
+<p>This removes the command and its files and keeps your settings. To delete everything, settings included:</p>
+<pre><code>syspulse uninstall --purge</code></pre>
+
+<h2 id="problems">Problems</h2>
+<h3>"Windows performance counters are not available"</h3>
+<p>The performance counter registry of Windows is damaged. From an administrator prompt, run <code>winmgmt /resyncperf</code>, then try again.</p>
+<h3>A line is missing</h3>
+<p>The PC does not provide that data to Windows: no thermal zone in the firmware, no energy counters in the processor, no battery. syspulse does not guess values.</p>
+<h3>Something else</h3>
+<p>Open an <a href="https://github.com/nebu0/syspulse/issues/new?template=bug.md">issue</a> with the output of <code>syspulse version</code> and <code>syspulse --json</code>.</p>
+
+<footer>syspulse is released under the <a href="https://github.com/nebu0/syspulse/blob/main/LICENSE">MIT License</a>. <a href="https://github.com/nebu0/syspulse">Source code</a> · <a href="https://github.com/nebu0/syspulse/blob/main/CHANGELOG.md">Changelog</a></footer>
+</main>
+<script>
+// A copy button on each command block.
+for (const pre of document.querySelectorAll('pre:not(.output)')) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Copy';
+  button.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(pre.querySelector('code').textContent);
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+  });
+  pre.appendChild(button);
+}
+</script>
+</body>
+</html>
