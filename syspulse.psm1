@@ -778,7 +778,7 @@ function Get-PulseVerdict {
         Get-BatteryVerdict $Pulse
     )
     if ($verdict.Count) { return $verdict[0] }
-    New-Verdict -Rule 'none' -Severity 'none' -Message 'Nothing unusual.'
+    New-Verdict -Rule 'none' -Severity 'none' -Message 'Nothing unusual'
 }
 
 #endregion
@@ -1279,7 +1279,7 @@ function Format-MemoryLine {
     param([Parameter(Position = 0)][AllowNull()] $Memory)
     if (-not $Memory) { return }
     $unit = Get-ByteUnit $Memory.TotalBytes
-    $text = '{0} / {1} {2}' -f (Format-Number ($Memory.UsedBytes / $unit.Divisor) '0.0'), (Format-Number ($Memory.TotalBytes / $unit.Divisor) '0.0'), $unit.Name
+    $text = '{0}/{1} {2}' -f (Format-Number ($Memory.UsedBytes / $unit.Divisor) '0.0'), (Format-Number ($Memory.TotalBytes / $unit.Divisor) '0.0'), $unit.Name
     Format-MeterLine 'Memory' $Memory.Percent -Color (Get-LevelColor $Memory.Percent -Warning 75 -Critical 90) -Detail @(New-Segment $text)
 }
 
@@ -1303,7 +1303,7 @@ function Format-NetworkLine {
     [OutputType([Array])]
     param([Parameter(Position = 0)][AllowNull()] $Network)
     if (-not $Network) { return }
-    $text = 'receive {0} {1} send {2}' -f (Format-BitRate $Network.ReceivedBytesPerSecond), $Script:Ui.Symbol.Dot, (Format-BitRate $Network.SentBytesPerSecond)
+    $text = 'send {0} {1} receive {2}' -f (Format-BitRate $Network.SentBytesPerSecond), $Script:Ui.Symbol.Dot, (Format-BitRate $Network.ReceivedBytesPerSecond)
     Format-TextLine 'Network' -Value @(New-Segment $text)
 }
 
@@ -1570,7 +1570,7 @@ Reading the output
   Memory                    Memory in use, as in Task Manager.
   Disk                      Active time of the busiest disk, and free space
                             on the system drive.
-  Network                   Data received and sent per second, all network
+  Network                   Data sent and received per second, all network
                             adapters together.
   GPU                       Utilization of the busiest GPU engine, and the
                             GPU memory in use.
@@ -1581,6 +1581,7 @@ Reading the output
                             is slowed down to cool it.
   Battery                   Charge, charge cycles, and health: full charge
                             capacity compared with when new.
+
 Exit codes
   0 success, 1 failure, 2 usage error
 '@ -split "`r?`n"
@@ -1614,11 +1615,11 @@ function Invoke-CliShow {
     try { $pulse = Read-SystemPulse -SampleMilliseconds $Script:Config.SampleMs -Top $option.Top -Sort $option.Sort -WarmUp $warmUp } finally { Hide-UiProgress }
     if (-not $pulse.Cpu) {
         # The processor counters exist on every Windows: without them, the counter registry is damaged.
-        Write-UiError 'Windows performance counters are not available.' -Hint 'Rebuild them from an administrator prompt: winmgmt /resyncperf'
+        Write-UiError 'Windows performance counters are not available' -Hint 'Rebuild them from an administrator prompt: winmgmt /resyncperf'
         return 1
     }
     if ($Request.Json) { Write-UiRaw ($pulse | ConvertTo-Json -Depth 6); return 0 }
-    Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Footer "Sampled in $(Format-Duration $watch.Elapsed).")
+    Write-UiFrame -Line @(Format-PulseView -Pulse $pulse -Footer "Sampled in $(Format-Duration $watch.Elapsed)")
     0
 }
 
@@ -1661,7 +1662,7 @@ function Invoke-CliWatch {
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
     if (-not (Test-UiWatchable)) {
-        Write-UiError '--watch needs an interactive terminal.' -Hint 'Run syspulse without --watch to print a single snapshot.'
+        Write-UiError '--watch needs an interactive terminal' -Hint "Run 'syspulse' without --watch to print a single snapshot."
         return 1
     }
     $option = Get-ShowOption $Request
@@ -1730,7 +1731,7 @@ function Invoke-CliPending {
     [CmdletBinding()]
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
-    Write-UiError "'$($Request.Command)' is not available yet."
+    Write-UiError "'$($Request.Command)' is not available yet"
     1
 }
 
