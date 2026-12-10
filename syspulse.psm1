@@ -1588,6 +1588,7 @@ function Test-CliRequest {
     }
     if ($Request.Watch -and $Request.Json) { return '--watch and --json cannot be used together' }
     if ($Request.Watch -and $Request.Quiet) { return '--watch and --quiet cannot be used together' }
+    if ($Request.Purge -and $Request.Command -ne 'uninstall') { return '--purge can only be used with uninstall' }
     $accepted = (Get-CliCommand)[$Request.Command]
     if ($Request.Arguments.Count -gt $accepted) { return "unexpected argument '$($Request.Arguments[$accepted])'" }
     ''
@@ -1675,6 +1676,219 @@ Reading the output
 Exit codes
   0 success, 1 failure, 2 usage error
 '@ -split "`r?`n"
+}
+
+#endregion
+#region Installation
+
+function Get-PackageItem {
+    # Runtime files only: tests and build scripts stay in the repository.
+    [CmdletBinding()]
+    [OutputType([string], [Array])]
+    param()
+    'syspulse.psd1', 'syspulse.psm1', 'syspulse.ps1', 'bin', 'README.md', 'CHANGELOG.md', 'LICENSE'
+}
+
+function New-InstallStep {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Builds an object.')]
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory, Position = 0)][string] $Message, [ValidateSet('Applied', 'Skipped')][string] $Outcome = 'Applied')
+    [pscustomobject]@{ Outcome = $Outcome; Message = $Message }
+}
+
+function Test-SamePath {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowEmptyString()][string] $Path, [AllowEmptyString()][string] $Other)
+    $Path.TrimEnd('\') -eq $Other.TrimEnd('\')
+}
+
+function Copy-SyspulsePackage {
+    # Copied to .staging first, then moved in place: a failed copy leaves the installed version intact.
+    # Items are replaced, not merged, so that files dropped in a newer version do not linger.
+    # Unblock-File removes the Mark of the Web from files extracted from a downloaded ZIP.
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param([Parameter(Mandatory)][string] $Source, [Parameter(Mandatory)][string] $Destination)
+    if (Test-SamePath ([IO.Path]::GetFullPath($Source)) ([IO.Path]::GetFullPath($Destination))) { return New-InstallStep "Files already in $Destination" -Outcome Skipped }
+    if (-not $PSCmdlet.ShouldProcess($Destination, "Copy syspulse $($Script:Config.Version)")) { return }
+    $staging = Join-Path $Destination '.staging'
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -Confirm:$false }
+    $null = New-Item -ItemType Directory -Path $staging -Force
+    $names = @(Get-PackageItem | Where-Object { Test-Path -LiteralPath (Join-Path $Source $_) })
+    foreach ($name in $names) { Copy-Item -LiteralPath (Join-Path $Source $name) -Destination (Join-Path $staging $name) -Recurse -Force -Confirm:$false }
+    Get-ChildItem -LiteralPath $staging -Recurse -File | Unblock-File -Confirm:$false
+    foreach ($name in $names) {
+        $target = Join-Path $Destination $name
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -Confirm:$false }
+        Move-Item -LiteralPath (Join-Path $staging $name) -Destination $target -Confirm:$false
+    }
+    Remove-Item -LiteralPath $staging -Recurse -Force -Confirm:$false
+    New-InstallStep "Files copied to $Destination"
+}
+
+function Get-UserPathValue {
+    # Read unexpanded, so that %VARIABLES% survive the write-back.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    $key = Get-Item -LiteralPath $Script:EnvironmentKey -ErrorAction SilentlyContinue
+    if ($null -eq $key) { return '' }
+    [string] $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+}
+
+function Set-UserPathValue {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][AllowEmptyString()][string] $Value)
+    if (-not $PSCmdlet.ShouldProcess('HKCU\Environment\Path', 'Update the user PATH')) { return }
+    if (-not (Test-Path -LiteralPath $Script:EnvironmentKey)) { $null = New-Item -Path $Script:EnvironmentKey -Force }
+    $null = New-ItemProperty -LiteralPath $Script:EnvironmentKey -Name 'Path' -Value $Value -PropertyType ExpandString -Force -Confirm:$false
+    Send-EnvironmentChange
+}
+
+function Send-EnvironmentChange {
+    # WM_SETTINGCHANGE "Environment" to HWND_BROADCAST, SMTO_ABORTIFHUNG, 5 s: new terminals see the new PATH.
+    [CmdletBinding()]
+    param()
+    if (-not ('Syspulse.Native' -as [type])) {
+        Add-Type -Namespace Syspulse -Name Native -MemberDefinition @"
+[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+"@
+    }
+    $result = [UIntPtr]::Zero
+    $null = [Syspulse.Native]::SendMessageTimeout([IntPtr] 0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref] $result)
+}
+
+function Get-NormalizedPathEntry {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()][string] $Entry)
+    [Environment]::ExpandEnvironmentVariables($Entry.Trim()).TrimEnd('\')
+}
+
+function Test-PathEntry {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowEmptyString()][string] $PathValue, [Parameter(Mandatory)][string] $Entry)
+    $wanted = Get-NormalizedPathEntry $Entry
+    @($PathValue -split ';' | Where-Object { (Get-NormalizedPathEntry $_) -eq $wanted }).Count -gt 0
+}
+
+function Get-PathWithEntry {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()][string] $PathValue, [Parameter(Mandatory)][string] $Entry)
+    if (Test-PathEntry $PathValue $Entry) { return $PathValue }
+    (@($PathValue -split ';' | Where-Object { $_ }) + $Entry) -join ';'
+}
+
+function Get-PathWithoutEntry {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowEmptyString()][string] $PathValue, [Parameter(Mandatory)][string] $Entry)
+    $wanted = Get-NormalizedPathEntry $Entry
+    @($PathValue -split ';' | Where-Object { $_ -and (Get-NormalizedPathEntry $_) -ne $wanted }) -join ';'
+}
+
+function Get-BinPathEntry {
+    # Saved as %LOCALAPPDATA%\..., so that the entry survives a profile rename.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string] $BinDir, [AllowEmptyString()][string] $LocalAppData = $env:LOCALAPPDATA)
+    $prefix = $LocalAppData.TrimEnd('\') + '\'
+    if ($LocalAppData -and $BinDir.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return '%LOCALAPPDATA%\' + $BinDir.Substring($prefix.Length) }
+    $BinDir
+}
+
+function Add-SyspulseToPath {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    $current = Get-UserPathValue
+    $updated = Get-PathWithEntry $current (Get-BinPathEntry $Script:Config.BinDir)
+    if ($updated -eq $current) { return New-InstallStep "Command 'syspulse' already on your PATH" -Outcome Skipped }
+    Set-UserPathValue -Value $updated -Confirm:$false
+    New-InstallStep "Command 'syspulse' added to your PATH"
+}
+
+function Remove-SyspulseFromPath {
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param()
+    $current = Get-UserPathValue
+    $updated = Get-PathWithoutEntry $current $Script:Config.BinDir
+    if ($updated -eq $current) { return New-InstallStep "Command 'syspulse' was not on your PATH" -Outcome Skipped }
+    if (-not $PSCmdlet.ShouldProcess('HKCU\Environment\Path', 'Remove syspulse')) { return }
+    Set-UserPathValue -Value $updated -Confirm:$false
+    New-InstallStep "Command 'syspulse' removed from your PATH"
+}
+
+function Get-DeferredRemoval {
+    # 'syspulse uninstall' runs from the files it deletes, and cmd.exe still reads bin\syspulse.cmd
+    # after PowerShell exits, so the deletion waits a few seconds.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string[]] $Path)
+    $commands = foreach ($item in $Path) {
+        if (Test-Path -LiteralPath $item -PathType Container) { 'rd /s /q "{0}"' -f $item } else { 'del /f /q "{0}"' -f $item }
+    }
+    '/d /c ping -n 4 127.0.0.1 >nul & ' + ($commands -join ' & ')
+}
+
+function Start-DeferredRemoval {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string[]] $Path)
+    if (-not $PSCmdlet.ShouldProcess(($Path -join ', '), 'Delete once syspulse exits')) { return }
+    Start-Process -FilePath $env:ComSpec -ArgumentList (Get-DeferredRemoval $Path) -WindowStyle Hidden
+}
+
+function Install-Syspulse {
+    # Also the upgrade: the installer of a new version runs 'install' from its extracted files.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+    $null = New-Item -ItemType Directory -Path $Script:Config.AppDir -Force
+    Copy-SyspulsePackage -Source $Script:ModuleRoot -Destination $Script:Config.AppDir -Confirm:$false
+    Add-SyspulseToPath
+}
+
+function Uninstall-Syspulse {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param([switch] $Purge)
+    Remove-SyspulseFromPath -Confirm:$false
+    $appDir = $Script:Config.AppDir
+    if ($Purge) {
+        if (-not (Test-Path -LiteralPath $appDir)) { return }
+        Start-DeferredRemoval -Path $appDir -Confirm:$false
+        return New-InstallStep "Folder $appDir deleted in a few seconds, settings included"
+    }
+    $files = @(Get-PackageItem | ForEach-Object { Join-Path $appDir $_ } | Where-Object { Test-Path -LiteralPath $_ })
+    if ($files.Count) {
+        Start-DeferredRemoval -Path $files -Confirm:$false
+        New-InstallStep 'Program files deleted in a few seconds'
+    }
+    if ((Test-Path -LiteralPath $Script:Config.SettingsFile) -or (Test-Path -LiteralPath $Script:Config.StateFile)) {
+        New-InstallStep "Settings kept in $appDir" -Outcome Skipped
+    }
+}
+
+function Format-StepView {
+    [CmdletBinding()]
+    [OutputType([Array])]
+    param([Parameter(Mandatory)][string] $Title, [AllowEmptyCollection()][object[]] $Step = @(), [string] $Footer = '')
+    Format-Header $Title
+    , @()
+    foreach ($item in $Step) {
+        $color = if ($item.Outcome -eq 'Applied') { 'Green' } else { 'DarkGray' }
+        , @((New-Segment '  '), (New-Segment $Script:Ui.Symbol[$item.Outcome] $color), (New-Segment " $($item.Message)"))
+    }
+    if ($Footer) {
+        , @()
+        , @(New-Segment $Footer 'Cyan')
+    }
 }
 
 #endregion
@@ -1876,6 +2090,25 @@ function Invoke-CliConfig {
     0
 }
 
+function Invoke-CliInstall {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Request', Justification = 'Common handler signature.')]
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)] $Request)
+    $steps = @(Install-Syspulse)
+    Write-UiFrame -Line @(Format-StepView 'install' -Step $steps -Footer "Open a new terminal and type 'syspulse' to get started.")
+    0
+}
+
+function Invoke-CliUninstall {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)] $Request)
+    $steps = @(Uninstall-Syspulse -Purge:$Request.Purge)
+    Write-UiFrame -Line @(Format-StepView 'uninstall' -Step $steps)
+    0
+}
+
 function Invoke-CliPending {
     [CmdletBinding()]
     [OutputType([int])]
@@ -1950,7 +2183,7 @@ function Invoke-SyspulseCli {
     }
     $handler = @{
         show = 'Invoke-CliShow'; version = 'Invoke-CliVersion'; help = 'Invoke-CliHelp'
-        config = 'Invoke-CliConfig'; update = 'Invoke-CliPending'; install = 'Invoke-CliPending'; uninstall = 'Invoke-CliPending'
+        config = 'Invoke-CliConfig'; update = 'Invoke-CliPending'; install = 'Invoke-CliInstall'; uninstall = 'Invoke-CliUninstall'
     }[$request.Command]
     try { [int] (& $handler -Request $request) }
     catch {
@@ -1965,6 +2198,7 @@ function Invoke-SyspulseCli {
 #endregion
 
 $Script:ModuleRoot = $PSScriptRoot
+$Script:EnvironmentKey = 'HKCU:\Environment'
 $Script:AnsiCode   = @{
     Black = 30; DarkRed = 31; DarkGreen = 32; DarkYellow = 33; DarkBlue = 34; DarkMagenta = 35; DarkCyan = 36; Gray = 37
     DarkGray = 90; Red = 91; Green = 92; Yellow = 93; Blue = 94; Magenta = 95; Cyan = 96; White = 97
