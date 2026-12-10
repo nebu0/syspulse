@@ -143,9 +143,16 @@ function Read-SyspulseSetting {
     [CmdletBinding()]
     [OutputType([hashtable])]
     param()
+    # Without a settings file, the defaults are taken as they are: nothing to check, and no JSON parser
+    # to load before the measures.
     $file = $Script:Config.SettingsFile
-    $json = ''
-    if (Test-Path -LiteralPath $file) { try { $json = [IO.File]::ReadAllText($file) } catch { $json = '' } }
+    if (-not (Test-Path -LiteralPath $file)) {
+        $spec = Get-SettingSpec
+        $setting = @{ Saved = @() }
+        foreach ($name in $spec.Keys) { $setting[$name] = $spec[$name].Default }
+        return $setting
+    }
+    $json = try { [IO.File]::ReadAllText($file) } catch { '' }
     ConvertFrom-SettingJson $json
 }
 
