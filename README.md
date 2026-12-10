@@ -9,29 +9,7 @@ and the processes behind it.
 
 Windows 10 or 11, with Windows PowerShell 5.1 or PowerShell 7. No administrator rights, no driver.
 
-```text
-syspulse 1.0.0 · LAPTOP · up 11 h 1 min
-
-  Nothing unusual
-
-  CPU      ████░░░░░░░░░░░░  27%   3.84 GHz boost (base speed 1.90 GHz)
-  Memory   ███████░░░░░░░░░  45%   7.0/15.7 GB
-  Disk     ░░░░░░░░░░░░░░░░   2% active time   C: 123 GB free of 237 GB
-  Network  send 6.9 Kbps · receive 35.0 Kbps
-  GPU      █░░░░░░░░░░░░░░░   4%   436 MB shared GPU memory
-
-  Power    CPU 20.6 W (cores 18.8 W, built-in graphics 0.2 W)   RAM 1.2 W
-  Thermal  72 °C   no throttling
-  Battery  80%   plugged in · 22 cycles · health 100%
-
-  Top processes        CPU    Memory     GPU
-    MsMpEng           2.0%    159 MB      0%
-    svchost           1.3%    159 MB      0%
-    System            1.3%   12.0 KB      0%
-    WmiPrvSE          1.0%   49.0 MB      0%
-
-Sampled in 1.1 s
-```
+![syspulse in Windows Terminal: summary line, load bars, power, temperature, battery and top processes](docs/syspulse.png)
 
 ## Install
 
