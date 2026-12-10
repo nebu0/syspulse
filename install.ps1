@@ -8,7 +8,11 @@
     $repository = 'nebu0/syspulse'
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('syspulse-' + [guid]::NewGuid().ToString('N'))
     $protocol = [Net.ServicePointManager]::SecurityProtocol
+    # Settings of the calling session that would skip the certificate check are not used here.
+    $PSDefaultParameterValues = @{}
+    $callback = [Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = $null
         # Windows PowerShell may default to TLS 1.0, which GitHub refuses: TLS 1.2 is added, nothing removed.
         # SystemDefault (0, the PowerShell 7 default) lets Windows choose and is left alone.
         $tls12 = [Net.SecurityProtocolType]::Tls12
@@ -58,6 +62,7 @@
         [Console]::Error.WriteLine("hint: Download syspulse.zip from https://github.com/$repository/releases/latest, extract it and run syspulse\bin\syspulse.cmd install.")
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $protocol
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = $callback
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

@@ -18,6 +18,7 @@ function Get-SyspulseConfig {
         StateFile       = Join-Path $AppDir 'state.json'
         LogFile         = Join-Path $AppDir 'update.log'
         MutexName       = 'Local\syspulse-update'
+        StateMutexName  = 'Local\syspulse-state'
         UpdateDays      = 7
         Repository      = 'nebu0/syspulse'
         SampleMs        = 500
@@ -233,7 +234,7 @@ function Get-ManifestVersion {
     [CmdletBinding()]
     [OutputType([string])]
     param([Parameter(Mandatory)][string] $Path)
-    $match = [regex]::Match([IO.File]::ReadAllText($Path), "ModuleVersion\s*=\s*'(\d+\.\d+\.\d+)'")
+    $match = [regex]::Match([IO.File]::ReadAllText($Path), "(?m)^[\s@{]*ModuleVersion\s*=\s*'(\d+\.\d+\.\d+)'")
     if (-not $match.Success) { throw "No module version in $Path." }
     $match.Groups[1].Value
 }
@@ -305,14 +306,22 @@ function Read-PulseState {
 }
 
 function Save-PulseState {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Value', Justification = 'Used in the locked block.')]
     [CmdletBinding()]
+    # The snapshot and the background update both write this file: one at a time, and through a
+    # temporary file, so that a reader never sees half of it.
     param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string] $Name, [AllowNull()] $Value)
-    $state = Read-PulseState $Path
-    if (-not $state) { $state = [pscustomobject]@{} }
-    $state | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    $key = $Name
     try {
-        $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force
-        [IO.File]::WriteAllText($Path, ($state | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
+        $null = Invoke-WithMutex -Name $Script:Config.StateMutexName -TimeoutMs 2000 -ScriptBlock {
+            $state = Read-PulseState $Path
+            if (-not $state) { $state = [pscustomobject]@{} }
+            $state | Add-Member -NotePropertyName $key -NotePropertyValue $Value -Force
+            $null = New-Item -ItemType Directory -Path (Split-Path $Path) -Force
+            $temporary = "$Path.tmp"
+            [IO.File]::WriteAllText($temporary, ($state | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
+            if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temporary, $Path, [NullString]::Value) } else { [IO.File]::Move($temporary, $Path) }
+        }
     } catch { Write-Verbose "${Path}: $($_.Exception.Message)" }
 }
 
@@ -1853,7 +1862,7 @@ function Get-DeferredRemoval {
     $commands = foreach ($item in $Path) {
         if (Test-Path -LiteralPath $item -PathType Container) { 'rd /s /q "{0}"' -f $item } else { 'del /f /q "{0}"' -f $item }
     }
-    '/d /c ping -n 4 127.0.0.1 >nul & ' + ($commands -join ' & ')
+    '/d /v:off /c ping -n 4 127.0.0.1 >nul & ' + ($commands -join ' & ')
 }
 
 function Start-DeferredRemoval {
@@ -1863,20 +1872,46 @@ function Start-DeferredRemoval {
     Start-Process -FilePath $env:ComSpec -ArgumentList (Get-DeferredRemoval $Path) -WindowStyle Hidden
 }
 
+function Invoke-WithUpdateLock {
+    # Install, uninstall and update take the lock of the background update, so that an update cannot
+    # bring back what an uninstall removed, nor mix the files of two versions. The installer that an
+    # update starts runs under the lock its parent holds: the parent tells it through the environment.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][scriptblock] $ScriptBlock)
+    if ($env:SYSPULSE_UPDATE_LOCK -eq '1') { return & $ScriptBlock }
+    # Invoke-WithMutex has its own $ScriptBlock: the block below must not use that name.
+    $work = $ScriptBlock
+    $run = @{ Done = $false }
+    $output = Invoke-WithMutex -Name $Script:Config.MutexName -ScriptBlock { $run.Done = $true; & $work }
+    if ($run.Done) { return $output }
+    throw 'An update is running in the background. Try again in a minute.'
+}
+
 function Install-Syspulse {
     # Also the upgrade: the installer of a new version runs 'install' from its extracted files.
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param()
-    $null = New-Item -ItemType Directory -Path $Script:Config.AppDir -Force
-    Copy-SyspulsePackage -Source $Script:ModuleRoot -Destination $Script:Config.AppDir -Confirm:$false
-    Add-SyspulseToPath
+    Invoke-WithUpdateLock {
+        $null = New-Item -ItemType Directory -Path $Script:Config.AppDir -Force
+        Copy-SyspulsePackage -Source $Script:ModuleRoot -Destination $Script:Config.AppDir -Confirm:$false
+        Add-SyspulseToPath
+    }
 }
 
 function Uninstall-Syspulse {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Purge', Justification = 'Used in the locked block.')]
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param([switch] $Purge)
+    Invoke-WithUpdateLock { Remove-SyspulseInstall -Purge:$Purge }
+}
+
+function Remove-SyspulseInstall {
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([pscustomobject])]
+    param([switch] $Purge)
+    if (-not $PSCmdlet.ShouldProcess($Script:Config.AppDir, 'Uninstall syspulse')) { return }
     Remove-SyspulseFromPath -Confirm:$false
     $appDir = $Script:Config.AppDir
     if ($Purge) {
@@ -2111,13 +2146,31 @@ function Expand-SafeArchive {
         $total = ($archive.Entries | Measure-Object -Property Length -Sum).Sum
         if ($total -gt $MaxBytes) { throw "The package would be larger than $MaxBytes bytes once extracted." }
         $targets = foreach ($entry in $archive.Entries) { , @($entry, (Get-SafeEntryPath -Root $root -Name $entry.FullName)) }
+        $written = @{ Bytes = 0L }
         foreach ($pair in $targets) {
             $entry, $target = $pair
             if ($entry.FullName.EndsWith('/')) { $null = New-Item -ItemType Directory -Path $target -Force; continue }
             $null = New-Item -ItemType Directory -Path (Split-Path $target) -Force
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+            Copy-ArchiveEntry -Entry $entry -Target $target -Written $written -MaxBytes $MaxBytes
         }
     } finally { $archive.Dispose() }
+}
+
+function Copy-ArchiveEntry {
+    # .NET Framework does not check that an entry expands to the size the archive declares: count the bytes.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)] $Entry, [Parameter(Mandatory)][string] $Target, [Parameter(Mandatory)][hashtable] $Written, [Parameter(Mandatory)][long] $MaxBytes)
+    if (-not $PSCmdlet.ShouldProcess($Target, 'Extract')) { return }
+    $source = $Entry.Open()
+    $file = [IO.File]::Open($Target, [IO.FileMode]::CreateNew)
+    try {
+        $buffer = New-Object byte[] 81920
+        while (($read = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $Written.Bytes += $read
+            if ($Written.Bytes -gt $MaxBytes) { throw "The package would be larger than $MaxBytes bytes once extracted." }
+            $file.Write($buffer, 0, $read)
+        }
+    } finally { $file.Dispose(); $source.Dispose() }
 }
 
 function Save-UpdatePackage {
@@ -2144,17 +2197,19 @@ function Invoke-PackageInstaller {
     param([Parameter(Mandatory)][string] $Entry)
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Entry`" install --quiet"
-    (Start-Process -FilePath $powershell -ArgumentList $arguments -Wait -NoNewWindow -PassThru).ExitCode
+    $env:SYSPULSE_UPDATE_LOCK = '1'
+    try { (Start-Process -FilePath $powershell -ArgumentList $arguments -Wait -NoNewWindow -PassThru).ExitCode }
+    finally { Remove-Item -LiteralPath Env:SYSPULSE_UPDATE_LOCK -ErrorAction SilentlyContinue }
 }
 
 function Invoke-WithMutex {
     # $OnBusy when another process holds the mutex.
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][scriptblock] $ScriptBlock, $OnBusy = $null)
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][scriptblock] $ScriptBlock, $OnBusy = $null, [int] $TimeoutMs = 0)
     $mutex = New-Object Threading.Mutex($false, $Name)
     $owned = $false
     try {
-        try { $owned = $mutex.WaitOne(0) }
+        try { $owned = $mutex.WaitOne($TimeoutMs) }
         catch [Threading.AbandonedMutexException] { $owned = $true }
         if (-not $owned) { return $OnBusy }
         & $ScriptBlock
@@ -2224,18 +2279,20 @@ function Write-UpdateLog {
 function Invoke-BackgroundUpdate {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Now', Justification = 'Used in the locked block.')]
     # Runs hidden. The check is saved before GitHub is called, so that an unreachable GitHub is tried
-    # again a week later, not at every launch. A refused network is tried again at the next launch.
+    # again a week later, not at every launch. A refused network is tried again the next day.
     [CmdletBinding()]
     param([datetime] $Now = (Get-Date))
-    $null = Invoke-WithMutex -Name $Script:Config.MutexName -ScriptBlock {
+    $result = Invoke-WithMutex -Name $Script:Config.MutexName -OnBusy 'busy' -ScriptBlock {
         $mode = (Read-SyspulseSetting).AutoUpdate
         if ($mode -eq 'off') { return }
         if (-not (Test-UpdateDue -LastCheck (Get-PropertyValue (Read-PulseState $Script:Config.StateFile) 'LastCheck') -Now $Now)) { return }
-        if (Get-NetworkBlockReason) { return }
-        Save-PulseState $Script:Config.StateFile -Name 'LastCheck' -Value $Now.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $checked = if (Get-NetworkBlockReason) { $Now.AddDays(1 - $Script:Config.UpdateDays) } else { $Now }
+        Save-PulseState $Script:Config.StateFile -Name 'LastCheck' -Value $checked.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        if ($checked -ne $Now) { return }
         try { Update-InBackground -Mode $mode }
         catch { Write-UpdateLog "Update check failed: $($_.Exception.Message)" }
     }
+    if ($result -eq 'busy') { Write-UpdateLog 'Update check skipped: another syspulse update is running.' }
 }
 
 function Update-InBackground {
@@ -2252,6 +2309,9 @@ function Update-InBackground {
     try {
         $null = New-Item -ItemType Directory -Path $temp -Force
         $package = Save-UpdatePackage -Release $release -Folder $temp
+        # Uninstalled, or updated by hand, during the download: nothing to do.
+        $installed = Join-Path $Script:Config.AppDir 'syspulse.psd1'
+        if (-not (Test-Path -LiteralPath $installed) -or (Get-ManifestVersion $installed) -ne $Script:Config.Version) { return }
         $code = Invoke-PackageInstaller -Entry (Join-Path $package 'syspulse.ps1')
         if ($code -ne 0) { throw "The installer of version $($release.Version) stopped with exit code $code." }
         $notice.Kind = 'updated'
@@ -2265,7 +2325,7 @@ function Start-BackgroundUpdate {
     [CmdletBinding(SupportsShouldProcess)]
     param()
     if (-not $PSCmdlet.ShouldProcess('GitHub', 'Check for updates in the background')) { return }
-    $manifest = (Join-Path $Script:ModuleRoot 'syspulse.psd1').Replace("'", "''")
+    $manifest = [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent((Join-Path $Script:ModuleRoot 'syspulse.psd1'))
     $command = "Import-Module -Name '$manifest'; & (Get-Module syspulse) { Invoke-BackgroundUpdate }"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -2551,6 +2611,18 @@ function Invoke-CliUpdate {
     [OutputType([int])]
     param([Parameter(Mandatory)] $Request)
     Write-UiFrame -Line @((Format-Header 'update'), @())
+    try { Invoke-WithUpdateLock { Update-Syspulse } }
+    catch {
+        Write-UiLine
+        Write-UiError $_.Exception.Message -Hint "Try again later, or download the latest release from https://github.com/$($Script:Config.Repository)/releases/latest."
+        1
+    }
+}
+
+function Update-Syspulse {
+    [CmdletBinding(SupportsShouldProcess)]
+    [OutputType([int])]
+    param()
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('syspulse-' + [guid]::NewGuid().ToString('N'))
     try {
         $release = Invoke-UpdateStep 'Checking for updates...' { Get-LatestRelease }
@@ -2559,6 +2631,7 @@ function Invoke-CliUpdate {
             return 0
         }
         Write-UiStepLine "syspulse $($release.Version) is available"
+        if (-not $PSCmdlet.ShouldProcess($Script:Config.AppDir, "Update to $($release.Version)")) { return 0 }
         $null = New-Item -ItemType Directory -Path $temp -Force
         $package = Invoke-UpdateStep "Downloading syspulse $($release.Version)..." { Save-UpdatePackage -Release $release -Folder $temp }
         Write-UiStepLine "Downloaded and verified $($Script:Config.AssetName) (SHA-256)"
@@ -2567,10 +2640,6 @@ function Invoke-CliUpdate {
         Write-UiStepLine "Installed $($release.Version)"
         Write-UiFrame -Line @(@(), @(New-Segment "What's new: $(Get-ChangelogUri -Version $release.Version -Date $release.Date)" 'Cyan'))
         0
-    } catch {
-        Write-UiLine
-        Write-UiError $_.Exception.Message -Hint "Try again later, or download the latest release from https://github.com/$($Script:Config.Repository)/releases/latest."
-        1
     } finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
