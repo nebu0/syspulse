@@ -376,10 +376,13 @@ function Get-BatteryDesign {
     [CmdletBinding()]
     param([AllowEmptyString()][string] $Id, [Parameter(Mandatory)][string] $StateFile)
     if (-not $Id) { return $null }
+    # A report without the capacity is tried again the next day.
+    $today = (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
     $cached = Get-PropertyValue (Read-PulseState $StateFile) 'BatteryDesign'
-    if ($cached -and (Get-PropertyValue $cached 'Id') -eq $Id) { return Get-PropertyValue $cached 'Capacity' }
+    $known = $null -ne (Get-PropertyValue $cached 'Capacity') -or (Get-PropertyValue $cached 'Date') -eq $today
+    if ($cached -and (Get-PropertyValue $cached 'Id') -eq $Id -and $known) { return Get-PropertyValue $cached 'Capacity' }
     $capacity = ConvertFrom-BatteryReport (Read-BatteryReport)
-    Save-PulseState $StateFile -Name 'BatteryDesign' -Value ([pscustomobject]@{ Id = $Id; Capacity = $capacity })
+    Save-PulseState $StateFile -Name 'BatteryDesign' -Value ([pscustomobject]@{ Id = $Id; Capacity = $capacity; Date = $today })
     $capacity
 }
 
@@ -585,7 +588,8 @@ function Get-ProcessMeasure {
     )
     $skip = @{ '_Total' = $true; 'Idle' = $true }
     $before = @{}
-    foreach ($item in $First) { if ($null -ne $item) { $before["$($item.Name)|$($item.IDProcess)"] = $item } }
+    # By PID: an instance name shifts when a process of the same name exits (chrome#1 becomes chrome).
+    foreach ($item in $First) { if ($null -ne $item) { $before[[string] $item.IDProcess] = $item } }
     $apps = @{}
     $owner = @{}
     foreach ($item in $Second) {
@@ -596,7 +600,7 @@ function Get-ProcessMeasure {
         $app = $apps[$name]
         $owner[[int] $item.IDProcess] = $app
         $app.Memory += [double] $item.WorkingSetPrivate
-        $old = $before["$($item.Name)|$($item.IDProcess)"]
+        $old = $before[[string] $item.IDProcess]
         if ($old -and $item.Timestamp_Sys100NS -gt $old.Timestamp_Sys100NS) {
             $app.Cpu += 100 * ([double] $item.PercentProcessorTime - [double] $old.PercentProcessorTime) / ([double] $item.Timestamp_Sys100NS - [double] $old.Timestamp_Sys100NS) / $ProcessorCount
         }
@@ -1102,7 +1106,7 @@ function Get-ByteUnit {
     [OutputType([hashtable])]
     param([Parameter(Mandatory, Position = 0)][double] $Bytes)
     $index = 0
-    while ($Bytes -ge 1024 -and $index -lt 4) { $Bytes /= 1024; $index++ }
+    while ($Bytes -ge 1023.5 -and $index -lt 4) { $Bytes /= 1024; $index++ }
     @{ Divisor = [math]::Pow(1024, $index); Name = @('B', 'KB', 'MB', 'GB', 'TB')[$index] }
 }
 
@@ -1113,7 +1117,7 @@ function Format-BitRate {
     param([Parameter(Mandatory, Position = 0)][double] $BytesPerSecond)
     $bits = $BytesPerSecond * 8
     $index = 0
-    while ($bits -ge 1000 -and $index -lt 3) { $bits /= 1000; $index++ }
+    while ($bits -ge 999.5 -and $index -lt 3) { $bits /= 1000; $index++ }
     $format = if ($index -eq 0 -or $bits -ge 99.95) { '0' } else { '0.0' }
     '{0} {1}' -f (Format-Number $bits $format), @('bps', 'Kbps', 'Mbps', 'Gbps')[$index]
 }
@@ -1166,6 +1170,8 @@ function ConvertTo-ScreenText {
     param([AllowEmptyCollection()][object[]] $Line = @(), [Parameter(Mandatory)][int] $Width, [Parameter(Mandatory)][int] $Height, [bool] $Color)
     $escape = [string] [char] 27
     $rows = New-Object Collections.Generic.List[object]
+    # A window too short for the frame keeps its last line, which says how to quit.
+    if ($Line.Count -gt $Height -and $Height -gt 1) { $Line = @($Line[0..($Height - 2)]) + , $Line[-1] }
     foreach ($item in $Line) {
         if ($rows.Count -ge $Height) { break }
         # One column spare: a character in the last column makes some terminals wrap early.
@@ -1549,7 +1555,7 @@ function New-CliRequest {
     [OutputType([pscustomobject])]
     param()
     [pscustomobject]@{
-        Command = ''; Arguments = @(); Interval = ''; Top = ''; Sort = ''
+        Command = ''; Arguments = @(); Interval = $null; Top = $null; Sort = $null
         Help = $false; Version = $false; Watch = $false; Json = $false; NoColor = $false; Purge = $false; Quiet = $false
         Error = ''
     }
@@ -1560,7 +1566,7 @@ function Get-CliSuggestion {
     [OutputType([string])]
     param([Parameter(Mandatory)][string] $Word, [Parameter(Mandatory)][string[]] $Candidate)
     if ($Word.Length -lt 2) { return '' }
-    $match = @($Candidate | Where-Object { $_.StartsWith($Word.Substring(0, 2), [StringComparison]::OrdinalIgnoreCase) } | Sort-Object)
+    $match = @($Candidate | Where-Object { $_.TrimStart('-').StartsWith($Word.Substring(0, 2), [StringComparison]::OrdinalIgnoreCase) } | Sort-Object)
     if ($match.Count -eq 0) { return '' }
     " (did you mean '$($match[0])'?)"
 }
@@ -1585,7 +1591,7 @@ function Read-CliFlag {
     $name, $value = ($Token -replace '^(--?|/)', '').ToLowerInvariant() -split '=', 2
     $table = Get-CliFlagTable
     $spec = $table[$name]
-    if (-not $spec) { $Request.Error = "unknown option '$Token'" + (Get-CliSuggestion -Word $name -Candidate @($table.Keys | Where-Object { $_.Length -gt 1 })); return }
+    if (-not $spec) { $Request.Error = "unknown option '$Token'" + (Get-CliSuggestion -Word $name -Candidate @($table.Keys | Where-Object { $_.Length -gt 1 } | ForEach-Object { "--$_" })); return }
     $kind, $target = $spec -split ':', 2
     if ($kind -eq 'Switch') { $Request.$target = $true; return }
     if ($null -eq $value) {
@@ -1612,7 +1618,7 @@ function Test-CliRequest {
     $spec = Get-SettingSpec
     foreach ($name in 'Interval', 'Top', 'Sort') {
         $text = $Request.$name
-        if ($text -and $null -eq (ConvertTo-SettingValue $spec[$name] $text)) { return Get-SettingError $spec[$name] $text }
+        if ($null -ne $text -and $null -eq (ConvertTo-SettingValue $spec[$name] $text)) { return Get-SettingError $spec[$name] $text }
     }
     if ($Request.Watch -and $Request.Json) { return '--watch and --json cannot be used together' }
     if ($Request.Watch -and $Request.Quiet) { return '--watch and --quiet cannot be used together' }
@@ -1674,7 +1680,7 @@ Options
       --json                Machine-readable output
       --no-color            Disable colors (NO_COLOR is honored too)
       --purge               With uninstall: also delete settings and state
-  -q, --quiet               Print errors only
+  -q, --quiet               Show only errors and requested data
   -h, --help                Show this help
 
 Examples

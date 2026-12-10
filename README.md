@@ -83,7 +83,7 @@ A line is left out when the PC does not provide its data.
 - Copies itself to `%LOCALAPPDATA%\syspulse`
 - Adds the `syspulse` command to your user `PATH`
 
-Once a week, after a snapshot, it asks github.com for a newer release and installs it in the
+Once a week, after a snapshot or `--watch`, it asks github.com for a newer release and installs it in the
 background. It skips the check on a metered connection. To be told instead, run
 `syspulse config AutoUpdate notify`; to turn it off, `syspulse config AutoUpdate off`.
 

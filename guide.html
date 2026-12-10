@@ -76,12 +76,19 @@ pre {
   position: relative; overflow-x: auto; padding: 1rem; line-height: 1.45;
   background: var(--bgColor-muted); border-radius: var(--borderRadius-medium);
 }
+pre:not(.output) { padding-right: 3.5rem; }
 pre.output { border: var(--borderWidth-thin) solid var(--borderColor-default); }
+/* Copy button as on GitHub: Octicons copy-16, then check-16 in the success color. */
 pre button {
-  position: absolute; top: 0.5rem; right: 0.5rem; padding: 0.2rem 0.6rem; cursor: pointer;
-  font: var(--text-body-size-medium) var(--fontStack-system); color: var(--fgColor-default);
-  background: var(--bgColor-default); border: var(--borderWidth-thin) solid var(--borderColor-default); border-radius: var(--borderRadius-medium);
+  position: absolute; top: 0.5rem; right: 0.5rem; display: flex; padding: 0.5rem; cursor: pointer;
+  color: var(--fgColor-muted); background: var(--bgColor-muted);
+  border: var(--borderWidth-thin) solid var(--borderColor-default); border-radius: var(--borderRadius-medium);
 }
+pre button:hover { color: var(--fgColor-default); }
+pre button svg { display: block; fill: currentColor; }
+pre button .check, pre button.copied .copy { display: none; }
+pre button.copied .check { display: block; }
+pre button.copied { color: var(--fgColor-success); }
 table { border-collapse: collapse; width: 100%; font-size: var(--text-body-size-medium); }
 th, td { text-align: left; vertical-align: top; padding: 0.4rem 0.75rem; border: var(--borderWidth-thin) solid var(--borderColor-default); }
 th { background: var(--bgColor-muted); font-weight: var(--text-title-weight-large); }
@@ -154,7 +161,7 @@ Sampled in 1.1 s</code></pre>
 <tr><td>Power</td><td>Power drawn by the processor, measured by its own energy counters. All of it ends up as heat, so this is the line to watch when the PC gets hot. Cores and built-in graphics are parts of it; memory (RAM) is measured apart. A separate graphics card is not included.</td></tr>
 <tr><td>Thermal</td><td>The hottest of the ACPI thermal zones of the PC, which is not always the processor core, and whether the processor is slowed down to cool it.</td></tr>
 <tr><td>Battery</td><td>Charge, charge cycles, and health: the capacity of a full charge compared with the capacity when new.</td></tr>
-<tr><td>Top processes</td><td>The processes using the most CPU (or memory, or GPU, with <code>--sort</code>). CPU is a share of the whole processor, as in Task Manager: 12.5% on an 8-thread processor is one thread fully busy.</td></tr>
+<tr><td>Top processes</td><td>The processes using the most CPU (or memory, or GPU, with <code>--sort</code>). CPU is a share of the whole processor, as in Task Manager: 12.5% on an 8-thread processor is one thread fully busy. syspulse leaves itself out, but not WmiPrvSE, the Windows service that answers its queries.</td></tr>
 </table>
 
 <h3>Colors</h3>
@@ -180,7 +187,7 @@ Sampled in 1.1 s</code></pre>
 <tr><td><code>-s</code>, <code>--sort &lt;column&gt;</code></td><td>Sort processes by <code>cpu</code> (default), <code>memory</code> or <code>gpu</code></td></tr>
 <tr><td><code>--json</code></td><td>Snapshot as JSON</td></tr>
 <tr><td><code>--no-color</code></td><td>No colors. The <code>NO_COLOR</code> environment variable works too.</td></tr>
-<tr><td><code>-q</code>, <code>--quiet</code></td><td>Print errors only</td></tr>
+<tr><td><code>-q</code>, <code>--quiet</code></td><td>Show only errors and the data you ask for: <code>--json</code> output, the value of a setting</td></tr>
 <tr><td><code>syspulse config</code></td><td>Show the settings, or change one</td></tr>
 <tr><td><code>syspulse update</code></td><td>Install the latest release now</td></tr>
 <tr><td><code>syspulse uninstall</code></td><td>Remove the command (<code>--purge</code> also deletes the settings)</td></tr>
@@ -194,7 +201,7 @@ Sampled in 1.1 s</code></pre>
 <pre><code>syspulse config DefaultView watch</code></pre>
 <table>
 <tr><th>Setting</th><th>Default</th><th>Values</th></tr>
-<tr><td><code>DefaultView</code></td><td><code>snapshot</code></td><td><code>snapshot</code> or <code>watch</code>. With <code>watch</code>, a snapshot is still printed for <code>--json</code>, <code>--quiet</code> or when the output is not a terminal.</td></tr>
+<tr><td><code>DefaultView</code></td><td><code>snapshot</code></td><td><code>snapshot</code> or <code>watch</code>. With <code>watch</code>, a snapshot is still printed for <code>--json</code>, <code>--quiet</code> or outside an interactive terminal.</td></tr>
 <tr><td><code>Interval</code></td><td><code>2</code></td><td>Seconds between refreshes, 0.5 to 3600</td></tr>
 <tr><td><code>Top</code></td><td><code>5</code></td><td>Processes to list, 0 to 100</td></tr>
 <tr><td><code>Sort</code></td><td><code>cpu</code></td><td><code>cpu</code>, <code>memory</code> or <code>gpu</code></td></tr>
@@ -210,7 +217,7 @@ Sampled in 1.1 s</code></pre>
 <p>A measure the PC does not provide is <code>null</code>.</p>
 
 <h2 id="updates">Updates</h2>
-<p>Once a week, after a snapshot, syspulse starts a hidden check in the background and gives you the prompt back at once. The check asks GitHub for the latest release, downloads it, verifies its SHA-256 and the contents of the archive, then installs it. The next snapshot says what changed, once. It skips the check when you are offline, roaming or on a metered connection.</p>
+<p>Once a week, after a snapshot or <code>--watch</code>, syspulse starts a hidden check in the background and gives you the prompt back at once. The check asks GitHub for the latest release, downloads it, verifies its SHA-256 and the contents of the archive, then installs it. The next snapshot says what changed, once. It skips the check when you are offline, roaming or on a metered connection.</p>
 <ul>
 <li><code>notify</code>: only tell you that a new version is available.</li>
 <li><code>off</code>: never check. <code>syspulse update</code> still works.</li>
@@ -218,7 +225,7 @@ Sampled in 1.1 s</code></pre>
 <p>Errors of the background check are written to <code>%LOCALAPPDATA%\syspulse\update.log</code>.</p>
 
 <h2 id="privacy">What it changes and what it sends</h2>
-<p>syspulse reads Windows performance counters and power settings; it needs no administrator rights and installs no driver. It writes only to <code>%LOCALAPPDATA%\syspulse</code> and adds one entry to your user <code>PATH</code>. The only network traffic is the update check to github.com, which sends nothing about your PC.</p>
+<p>syspulse reads Windows performance counters and power settings; it needs no administrator rights and installs no driver. It writes only to <code>%LOCALAPPDATA%\syspulse</code>, apart from temporary files it deletes, and adds one entry to your user <code>PATH</code>. The only network traffic is the update check to github.com, which sends nothing about your PC.</p>
 
 <h2 id="uninstall">Uninstall</h2>
 <pre><code>syspulse uninstall</code></pre>
@@ -240,11 +247,22 @@ Sampled in 1.1 s</code></pre>
 for (const pre of document.querySelectorAll('pre:not(.output)')) {
   const button = document.createElement('button');
   button.type = 'button';
-  button.textContent = 'Copy';
+  button.setAttribute('aria-label', 'Copy');
+  button.title = 'Copy';
+  // Icons: Primer Octicons 19.43.0 (MIT), https://primer.style/octicons
+  button.innerHTML =
+    '<svg class="copy" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>' +
+    '<svg class="check" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>';
   button.addEventListener('click', async () => {
     await navigator.clipboard.writeText(pre.querySelector('code').textContent);
-    button.textContent = 'Copied';
-    setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+    button.classList.add('copied');
+    button.setAttribute('aria-label', 'Copied');
+    button.title = 'Copied';
+    setTimeout(() => {
+      button.classList.remove('copied');
+      button.setAttribute('aria-label', 'Copy');
+      button.title = 'Copy';
+    }, 2000);
   });
   pre.appendChild(button);
 }
