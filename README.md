@@ -9,8 +9,6 @@ and the processes behind it.
 
 Windows 10 or 11, with Windows PowerShell 5.1 or PowerShell 7. No administrator rights, no driver.
 
-![syspulse in Windows Terminal: summary line, load bars, power, temperature, battery and top processes](docs/syspulse.png)
-
 ## Install
 
 Open PowerShell and paste:
